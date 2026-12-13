@@ -1310,6 +1310,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "释放内置组件失败:", err)
 	} else {
 		bundle.Apply(helpers)
+		// The sidecar is spawned detached, so an upgrade can leave the previous
+		// build running and holding its version directory. Clear it before
+		// core.New starts probing the port.
+		if keep := helpers["wxapkg-dump.exe"]; keep != "" {
+			if killed := dumpclient.PruneStaleSidecars(filepath.Join(p.Data, "bin"), keep); len(killed) > 0 {
+				fmt.Fprintf(os.Stderr, "已结束 %d 个遗留的 wxapkg-dump 进程\n", len(killed))
+			}
+		}
 	}
 	svc := core.New(p)
 	if *cfgPath != "" {
