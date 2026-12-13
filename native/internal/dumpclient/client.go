@@ -364,7 +364,7 @@ func (c *Client) Ensure(ctx context.Context) error {
 			return probeErr
 		}
 		if supported {
-			return nil
+			return c.ensureListenerIdentity(ctx)
 		}
 		if !c.opts.AutoStart {
 			return c.incompatibleSidecarError()
@@ -571,6 +571,22 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	var s Status
 	err := c.do(ctx, http.MethodGet, statusPath, nil, &s)
 	return s, err
+}
+
+// Health is the build identity a sidecar reports about itself. Older builds
+// only fill Version; Build/PID/Exe were added in 1.0.1.
+type Health struct {
+	Version string `json:"version"`
+	Build   string `json:"build"`
+	PID     int    `json:"pid"`
+	Exe     string `json:"exe"`
+}
+
+// Health reads the sidecar's self-description.
+func (c *Client) Health(ctx context.Context) (Health, error) {
+	var health Health
+	err := c.do(ctx, http.MethodGet, healthPath, nil, &health)
+	return health, err
 }
 
 // KeepAlive renews the current account's UAL/iLink session and persists the

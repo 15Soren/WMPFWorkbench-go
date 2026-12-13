@@ -144,6 +144,93 @@ func displayPath(path string) string {
 	return path
 }
 
+// listenerIdentity is the process currently answering on the sidecar port.
+type listenerIdentity struct {
+	Path string
+	PID  int
+}
+
+// listeningProcess asks the sidecar who it is; builds from 1.0.1 disclose the
+// image path in /api/health, older ones are inspected through the OS.
+func (c *Client) listeningProcess(ctx context.Context) (listenerIdentity, bool) {
+	if health, err := c.Health(ctx); err == nil && strings.TrimSpace(health.Exe) != "" {
+		return listenerIdentity{Path: health.Exe, PID: health.PID}, true
+	}
+	info, err := inspectListener(c.port())
+	if err != nil || strings.TrimSpace(info.Path) == "" {
+		return listenerIdentity{}, false
+	}
+	return listenerIdentity{Path: info.Path, PID: info.PID}, true
+}
+
+// listenerMatchesExpected reports whether the answering sidecar is the binary
+// this process extracted. An unknown identity counts as a match, so a probe
+// failure can never kill a healthy process.
+func (c *Client) listenerMatchesExpected(ctx context.Context) (bool, listenerIdentity) {
+	expected := strings.TrimSpace(c.opts.ExePath)
+	if expected == "" {
+		return true, listenerIdentity{}
+	}
+	id, ok := c.listeningProcess(ctx)
+	if !ok {
+		return true, listenerIdentity{}
+	}
+	return samePath(id.Path, expected), id
+}
+
+// ensureListenerIdentity replaces an orphaned sidecar that still owns the port
+// after an upgrade. The sidecar is spawned detached, so an older GUI can leave
+// it behind; without this check the new GUI would reuse code it did not ship.
+func (c *Client) ensureListenerIdentity(ctx context.Context) error {
+	if match, _ := c.listenerMatchesExpected(ctx); match {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if match, _ := c.listenerMatchesExpected(ctx); match {
+		return nil
+	}
+	if err := c.ensureExe(); err != nil {
+		return err
+	}
+	if match, _ := c.listenerMatchesExpected(ctx); match {
+		return nil
+	}
+	_, id := c.listenerMatchesExpected(ctx)
+	if err := c.replaceStaleListener(ctx, id); err != nil {
+		return err
+	}
+	return c.startLocked(ctx)
+}
+
+// replaceStaleListener terminates one managed sidecar whose image is not the
+// expected binary, then frees the port for the caller to start the new one.
+func (c *Client) replaceStaleListener(ctx context.Context, id listenerIdentity) error {
+	port := c.port()
+	if id.PID <= 0 {
+		return fmt.Errorf("端口 %d 被另一个 wxapkg-dump 占用（路径 %s），但无法读取其进程号；请手动结束该进程后重启工作台", port, displayPath(id.Path))
+	}
+	if !isManagedSidecarPath(id.Path, c.opts.ManagedDir) {
+		return fmt.Errorf("端口 %d 被另一个 wxapkg-dump 占用（PID %d，路径 %s），且不在工作台数据目录内；为避免误杀，未自动终止。请手动结束该进程后重启工作台", port, id.PID, displayPath(id.Path))
+	}
+	currentPath, err := inspectImagePath(id.PID)
+	if err != nil || !samePath(currentPath, id.Path) || !isManagedSidecarPath(currentPath, c.opts.ManagedDir) {
+		return fmt.Errorf("终止前复核 sidecar（PID %d）失败（复核路径 %s）：%v。为避免误杀，未自动终止；请手动结束该进程后重启工作台", id.PID, displayPath(currentPath), err)
+	}
+	c.logf("检测到旧版 sidecar（PID %d，%s），正在替换为 %s", id.PID, id.Path, c.opts.ExePath)
+	if err := killPID(id.PID); err != nil {
+		return fmt.Errorf("终止旧版 sidecar（PID %d）失败：%w；请手动结束该进程后重启工作台", id.PID, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !c.Reachable(ctx) {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("旧版 sidecar（PID %d）已终止，但端口 %d 仍未释放；请重启工作台", id.PID, port)
+}
+
 func isManagedSidecarPath(path, managedDir string) bool {
 	if strings.TrimSpace(path) == "" || strings.TrimSpace(managedDir) == "" {
 		return false
