@@ -173,11 +173,13 @@ func normalizeQRImage(raw string) (image, kind, imageURL string) {
 	return "data:image/png;base64," + raw, "base64", ""
 }
 
-func (s *Service) LoginQRCreate(ctx context.Context) (map[string]any, error) {
+// LoginQRCreate mints a QR code on one channel. An empty channel means the
+// sidecar's default (App Store), which is also what older sidecars support.
+func (s *Service) LoginQRCreate(ctx context.Context, channel string) (map[string]any, error) {
 	if err := s.Dump.Ensure(ctx); err != nil {
 		return nil, err
 	}
-	q, err := s.Dump.LoginQR(ctx, "")
+	q, err := s.Dump.LoginQR(ctx, channel)
 	if err != nil {
 		return nil, err
 	}
@@ -186,11 +188,30 @@ func (s *Service) LoginQRCreate(ctx context.Context) (map[string]any, error) {
 	if ttl <= 0 {
 		ttl = 240
 	}
+	// The sidecar reports the channel it actually used; an older one reports
+	// nothing, and the request came from the single App Store flow.
+	product := q.Product
+	if product == "" {
+		product = "appstore"
+	}
 	return map[string]any{"session_id": q.SessionID, "image_base64": img,
 		"image_kind": imageKind, "image_url": imageURL,
 		"qr_content": q.QRContent, "expires_in": q.ExpiresIn,
+		"product": product, "channel_name": q.ChannelName,
 		"ttl_seconds": ttl, "expires_at": time.Now().Add(time.Duration(ttl) * time.Second).UnixMilli(),
 		"healthy": true}, nil
+}
+
+// LoginChannels lists the channels the sidecar can mint a code for. Sidecars
+// that predate channels answer 404; the caller then keeps a single default.
+func (s *Service) LoginChannels(ctx context.Context) ([]dumpclient.ChannelOption, error) {
+	if s.Dump == nil {
+		return nil, errors.New("导出服务未初始化")
+	}
+	if err := s.Dump.Ensure(ctx); err != nil {
+		return nil, err
+	}
+	return s.Dump.Channels(ctx)
 }
 
 // LoginQRPoll polls QR state and maps it to the GUI's status shape.
@@ -206,12 +227,22 @@ func (s *Service) LoginQRPoll(ctx context.Context, sid string) (map[string]any, 
 		status = "authorized"
 	}
 	if status == "confirmed" && r.OpenID != "" {
-		_, _ = s.Config.Update(ctx, map[string]any{"selected_account": r.OpenID})
+		// The confirmed account is already stored; read it back so the cached
+		// identity carries its channel-scoped key, not just the openid.
+		id, provider, providerName := r.OpenID, "", ""
+		if st, err := s.Dump.Status(ctx); err == nil && st.Account != nil {
+			if ref := st.Account.Ref(); ref != "" {
+				id = ref
+			}
+			provider, providerName = st.Account.Provider, st.Account.ProviderName
+		}
+		_, _ = s.Config.Update(ctx, map[string]any{"selected_account": id})
 		// Cache identity: the QR session is consumed on confirm, so the final
 		// QRConfirm step must NOT call CheckQR again.
 		s.mu.Lock()
-		s.lastQRIdentity = map[string]any{"id": r.OpenID, "openid": r.OpenID,
-			"nickname": r.NickName, "avatar": r.Avatar, "status": "confirmed"}
+		s.lastQRIdentity = map[string]any{"id": id, "openid": r.OpenID,
+			"nickname": r.NickName, "avatar": r.Avatar, "status": "confirmed",
+			"provider": provider, "provider_name": providerName}
 		s.mu.Unlock()
 	}
 	return map[string]any{"status": status, "state": status, "code": status,
@@ -238,10 +269,18 @@ func (s *Service) LoginQRConfirm(ctx context.Context, sid string) (map[string]an
 	if st.Account != nil {
 		openid, nick = st.Account.OpenID, st.Account.NickName
 	}
-	if openid != "" {
-		_, _ = s.Config.Update(ctx, map[string]any{"selected_account": openid})
+	id, provider, providerName := openid, "", ""
+	if st.Account != nil {
+		if ref := st.Account.Ref(); ref != "" {
+			id = ref
+		}
+		provider, providerName = st.Account.Provider, st.Account.ProviderName
 	}
-	return map[string]any{"id": openid, "openid": openid, "nickname": nick, "status": "confirmed"}, nil
+	if id != "" {
+		_, _ = s.Config.Update(ctx, map[string]any{"selected_account": id})
+	}
+	return map[string]any{"id": id, "openid": openid, "nickname": nick,
+		"provider": provider, "provider_name": providerName, "status": "confirmed"}, nil
 }
 
 // dumpAccountForStatus builds a GUI-compatible account list from the sidecar's
@@ -301,10 +340,18 @@ func (s *Service) dumpAccountForStatus(ctx context.Context) (any, error) {
 	checked := s.lastAccountCheck
 	s.mu.Unlock()
 	view := func(a dumpclient.AccountView) map[string]any {
+		// The same WeChat account may be signed in on several channels at once,
+		// so the row id is the channel-scoped identity when the sidecar has one.
+		id := a.Ref()
+		if id == "" {
+			id = a.OpenID
+		}
 		row := map[string]any{
-			"id": a.OpenID, "openid": a.OpenID,
+			"id": id, "openid": a.OpenID,
 			"nickname": a.NickName, "avatar": a.Avatar,
-			"status": a.Status, "online": a.Online, "current": a.Current,
+			"provider": a.Provider, "provider_name": a.ProviderName,
+			"identity": a.Ref(),
+			"status":   a.Status, "online": a.Online, "current": a.Current,
 		}
 		// The GUI account table renders last_checked_at. Prefer the explicit
 		// manual-check timestamp; fall back to the sidecar's token refresh time.

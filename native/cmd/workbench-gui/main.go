@@ -540,11 +540,11 @@ func (b *Backend) RefreshAccount() (any, error) {
 }
 
 func (b *Backend) SelectAccount(ref string) error {
-	// Switch in the sidecar (multi-account) so subsequent launches use the new
-	// account's session, then keep the local config mirror in sync.
+	// Switch in the sidecar (multi-account, multi-channel) so subsequent
+	// launches use the new account's session, then keep the config mirror in sync.
 	if b.svc.Dump != nil {
 		if err := b.svc.Dump.SelectAccount(b.ctx, ref); err != nil {
-			b.logErr("切换当前账号", err, "openid="+ref)
+			b.logErr("切换当前账号", err, "account="+ref)
 			return err
 		}
 	}
@@ -555,17 +555,18 @@ func (b *Backend) SelectAccount(ref string) error {
 	return nil
 }
 
-// DeleteAccount removes one remembered account from the sidecar.
-func (b *Backend) DeleteAccount(openid string) (any, error) {
+// DeleteAccount removes one remembered account from the sidecar. The reference
+// is the account's channel identity (or a bare openid on older sidecars).
+func (b *Backend) DeleteAccount(ref string) (any, error) {
 	if b.svc.Dump == nil {
 		return map[string]any{"ok": false, "reason": "授权服务未初始化"}, nil
 	}
-	if err := b.svc.Dump.DeleteAccount(b.ctx, openid); err != nil {
-		b.logErr("删除账号", err, "openid="+openid)
+	if err := b.svc.Dump.DeleteAccount(b.ctx, ref); err != nil {
+		b.logErr("删除账号", err, "account="+ref)
 		return nil, err
 	}
 	b.logf("已删除账号")
-	return map[string]any{"ok": true, "openid": openid}, nil
+	return map[string]any{"ok": true, "id": ref, "openid": ref}, nil
 }
 
 // Avatar returns the profile image URL of the account identified by ref, not
@@ -602,18 +603,49 @@ func (b *Backend) Avatar(ref string) (string, error) {
 	return match(accounts), nil
 }
 
-func (b *Backend) QRCreate() (any, error) {
+// QRCreate mints a login QR code on one channel. An empty channel means the
+// sidecar's default (App Store).
+func (b *Backend) QRCreate(channel string) (any, error) {
 	b.mu.Lock()
 	b.qrLastState = ""
 	b.mu.Unlock()
-	b.logf("正在生成登录二维码…")
-	result, err := b.svc.LoginQRCreate(b.ctx)
+	channel = strings.TrimSpace(channel)
+	if channel == "" {
+		b.logf("正在生成登录二维码…")
+	} else {
+		b.logf("正在生成登录二维码（渠道：%s）…", channel)
+	}
+	result, err := b.svc.LoginQRCreate(b.ctx, channel)
 	if err != nil {
 		b.logErr("二维码生成", err, "请确认授权服务已启动且网络可用")
 		return nil, err
 	}
-	b.logf("新二维码已生成，等待微信扫描")
+	if name, ok := result["channel_name"].(string); ok && name != "" {
+		b.logf("新二维码已生成（%s），等待微信扫描", name)
+	} else {
+		b.logf("新二维码已生成，等待微信扫描")
+	}
 	return result, nil
+}
+
+// LoginChannels lists the login channels the bundled sidecar supports. An older
+// sidecar answers 404; the caller then shows no channel picker.
+func (b *Backend) LoginChannels() (any, error) {
+	if b.svc.Dump == nil {
+		return map[string]any{"channels": []any{}, "error": "授权服务未初始化"}, nil
+	}
+	channels, err := b.svc.LoginChannels(b.ctx)
+	if err != nil {
+		return map[string]any{"channels": []any{}, "error": err.Error()}, nil
+	}
+	items := make([]map[string]any, 0, len(channels))
+	for _, channel := range channels {
+		items = append(items, map[string]any{
+			"id": channel.ID, "name": channel.Name,
+			"available": channel.Available, "default": channel.Default,
+		})
+	}
+	return map[string]any{"channels": items}, nil
 }
 
 func (b *Backend) QRPoll(session string) (any, error) {

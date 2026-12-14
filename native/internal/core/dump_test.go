@@ -29,7 +29,7 @@ func TestLoginQRCreateMapsFields(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := dumpTestService(t, srv.URL)
-	q, err := s.LoginQRCreate(context.Background())
+	q, err := s.LoginQRCreate(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestLoginQRCreateKeepsRemoteURL(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := dumpTestService(t, srv.URL)
-	q, err := s.LoginQRCreate(context.Background())
+	q, err := s.LoginQRCreate(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,5 +163,112 @@ func TestDumpAccountForStatusMapsLastChecked(t *testing.T) {
 	accounts = out.(map[string]any)["accounts"].([]map[string]any)
 	if accounts[0]["last_checked_at"] != stamp {
 		t.Fatalf("manual check did not update last_checked_at: %v (want %d)", accounts[0], stamp)
+	}
+}
+
+// channelServer answers the two probes Ensure performs (health identity and the
+// keepalive route) with a handler that also serves the route under test.
+func channelServer(t *testing.T, path string, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-api-protocol", "1")
+		switch r.URL.Path {
+		case "/api/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "command": "health",
+				"version": "1.0.1", "protocol": 1,
+				"data": map[string]any{"exe": "wxapkg-dump.exe", "pid": 1}})
+		case "/api/ilink/account/keepalive":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "command": "ilink account keepalive",
+				"version": "1.0.1", "protocol": 1, "data": map[string]any{}})
+		case path:
+			handler(w, r)
+		case "/api/ilink/status":
+			// Ensure reads the status before it trusts the port.
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "command": "ilink status",
+				"version": "1.0.1", "protocol": 1,
+				"data": map[string]any{"implementation": "native", "account": nil, "accounts": []any{}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+func TestLoginQRCreatePassesTheChannel(t *testing.T) {
+	var product string
+	srv := channelServer(t, "/api/ilink/login/qr", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		product, _ = body["product"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "command": "ilink login qr",
+			"version": "1.0.0", "protocol": 1, "data": map[string]any{
+				"sessionId": "sid-p", "qrImage": "data:image/png;base64,AAAA", "expiresIn": 240,
+				"product": "pcmgr", "channelName": "电脑管家"}})
+	})
+	defer srv.Close()
+	s := dumpTestService(t, srv.URL)
+	q, err := s.LoginQRCreate(context.Background(), "pcmgr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if product != "pcmgr" {
+		t.Fatalf("sidecar received product=%q", product)
+	}
+	if q["product"] != "pcmgr" || q["channel_name"] != "电脑管家" {
+		t.Fatalf("channel fields not mapped: %+v", q)
+	}
+}
+
+func TestLoginQRCreateFallsBackToAppstore(t *testing.T) {
+	srv := channelServer(t, "/api/ilink/login/qr", func(w http.ResponseWriter, r *http.Request) {
+		// A sidecar that predates channels reports neither product nor name.
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "command": "ilink login qr",
+			"version": "1.0.0", "protocol": 1, "data": map[string]any{
+				"sessionId": "sid-old", "qrImage": "data:image/png;base64,AAAA", "expiresIn": 240}})
+	})
+	defer srv.Close()
+	s := dumpTestService(t, srv.URL)
+	q, err := s.LoginQRCreate(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q["product"] != "appstore" {
+		t.Fatalf("product=%v", q["product"])
+	}
+}
+
+func TestAccountsAreKeyedByChannelIdentity(t *testing.T) {
+	srv := channelServer(t, "/api/ilink/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "command": "ilink status",
+			"version": "1.0.1", "protocol": 1,
+			"data": map[string]any{"implementation": "native",
+				"accounts": []map[string]any{
+					{"openid": "owSAME", "identity": "appstore:owSAME", "provider": "appstore",
+						"providerName": "应用宝", "nickName": "同一人", "online": true, "current": true},
+					{"openid": "owSAME", "identity": "pcmgr:42", "provider": "pcmgr",
+						"providerName": "电脑管家", "nickName": "同一人", "online": true},
+				}}})
+	})
+	defer srv.Close()
+	s := dumpTestService(t, srv.URL)
+	out, err := s.dumpAccountForStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts, ok := out.(map[string]any)["accounts"].([]map[string]any)
+	if !ok {
+		t.Fatalf("accounts not mapped: %#v", out.(map[string]any)["accounts"])
+	}
+	if len(accounts) != 2 {
+		t.Fatalf("accounts=%v", accounts)
+	}
+	// The same openid on two channels must still be two selectable rows.
+	if accounts[0]["id"] == accounts[1]["id"] {
+		t.Fatalf("rows collapsed onto one id: %+v", accounts)
+	}
+	if accounts[1]["provider_name"] != "电脑管家" || accounts[1]["identity"] != "pcmgr:42" {
+		t.Fatalf("channel fields missing: %+v", accounts[1])
+	}
+	if accounts[0]["openid"] != "owSAME" {
+		t.Fatalf("openid must stay for display: %+v", accounts[0])
 	}
 }
