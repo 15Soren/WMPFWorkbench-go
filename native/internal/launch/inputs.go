@@ -533,6 +533,22 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 		fetchErr = err
 		return out, err
 	}
+	if strings.TrimSpace(session.Pairs["provider"]) == "pcmgr" {
+		// PC Manager runs applets directly with its native launch-data command
+		// (20158); App Store listing state is not its launch gate. Direct launch
+		// also avoids the two-hop runtime switch that resets the PC Manager host.
+		if _, launchErr := pcmgrFetchLaunchData(ctx, c, session, id, ""); launchErr != nil {
+			out.State = "unlisted"
+			out.Reason = "电脑管家启动参数不可用: " + launchErr.Error()
+			c.putListingCache(id, out)
+			return out, nil
+		}
+		out.Listed = true
+		out.State = "listed"
+		out.Reason = "电脑管家渠道由原生命令 20158 提供启动参数"
+		c.putListingCache(id, out)
+		return out, nil
+	}
 	detail, err := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{
 		"env_info": map[string]any{"guid": session.Pairs["guid"], "media_channel": "2100100018"},
 		"pkg_name": id,
@@ -640,36 +656,63 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	}
 	loginProvider := strings.TrimSpace(session.Pairs["provider"])
 	var info map[string]any
-	if cached, ok := c.getCachedListing(id); ok && cached.Listed && len(cached.Detail) > 0 {
-		info = cached.Detail
+	kind := 0
+	appName := ""
+	if loginProvider == "pcmgr" {
+		// PC Manager's own native launch-data command (20158) is the authority
+		// for launchability; App Store listing state does not apply (an applet
+		// may be unlisted there yet still have a valid PC Manager envelope). The
+		// App Store detail is still queried opportunistically for display name
+		// and game type metadata.
+		detail, derr := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{"env_info": map[string]any{"guid": session.Pairs["guid"], "media_channel": "2100100018"}, "pkg_name": id}, "pc_yyb", "", "")
+		if derr == nil {
+			for _, v := range object(object(detail["data"])["apps"]) {
+				if candidate := object(v); candidate["pkg_name"] == id {
+					info = candidate
+					break
+				}
+			}
+		}
+		if info != nil {
+			appName, _ = info["app_name"].(string)
+			kind = integer(info["game_type"])
+		}
+		if kind != 2 && kind != 3 {
+			kind = 3
+		}
 	} else {
-		detail, err := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{"env_info": map[string]any{"guid": session.Pairs["guid"], "media_channel": "2100100018"}, "pkg_name": id}, "pc_yyb", "", "")
-		if err != nil {
-			return nil, err
-		}
-		for _, v := range object(object(detail["data"])["apps"]) {
-			if candidate := object(v); candidate["pkg_name"] == id {
-				info = candidate
-				break
+		if cached, ok := c.getCachedListing(id); ok && cached.Listed && len(cached.Detail) > 0 {
+			info = cached.Detail
+		} else {
+			detail, err := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{"env_info": map[string]any{"guid": session.Pairs["guid"], "media_channel": "2100100018"}, "pkg_name": id}, "pc_yyb", "", "")
+			if err != nil {
+				return nil, err
+			}
+			for _, v := range object(object(detail["data"])["apps"]) {
+				if candidate := object(v); candidate["pkg_name"] == id {
+					info = candidate
+					break
+				}
+			}
+			if info != nil && integer(info["status"]) == 1 {
+				cachedKind := integer(info["game_type"])
+				if cachedKind == 2 || cachedKind == 3 {
+					cachedName, _ := info["app_name"].(string)
+					c.putListingCache(id, Listing{AppID: id, State: "listed", Listed: true, AppName: cachedName, GameType: cachedKind, Detail: info})
+				}
 			}
 		}
-		if info != nil && integer(info["status"]) == 1 {
-			kind := integer(info["game_type"])
-			if kind == 2 || kind == 3 {
-				appName, _ := info["app_name"].(string)
-				c.putListingCache(id, Listing{AppID: id, State: "listed", Listed: true, AppName: appName, GameType: kind, Detail: info})
-			}
+		if info == nil {
+			return nil, errors.New("服务端详情中没有请求的小程序")
 		}
-	}
-	if info == nil {
-		return nil, errors.New("服务端详情中没有请求的小程序")
-	}
-	if integer(info["status"]) != 1 {
-		return nil, errors.New("小程序当前未上架")
-	}
-	kind := integer(info["game_type"])
-	if kind != 2 && kind != 3 {
-		return nil, errors.New("服务端详情未提供有效的小程序类型")
+		if integer(info["status"]) != 1 {
+			return nil, errors.New("小程序当前未上架")
+		}
+		kind = integer(info["game_type"])
+		if kind != 2 && kind != 3 {
+			return nil, errors.New("服务端详情未提供有效的小程序类型")
+		}
+		appName, _ = info["app_name"].(string)
 	}
 	var encrypted map[string]any
 	hostAppID := "wxd44977328b36e647"
@@ -747,7 +790,7 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	if includeTicket {
 		provider = "desktop_login"
 	}
-	meta := map[string]any{"appid": id, "app_name": info["app_name"], "game_type": kind, "entry_empty": entry == "", "minted_at": time.Now().Format("2006-01-02 15:04:05"), "cfg_bytes": len(cfg), "f27_bytes": len(f27), "login_buffer_chars": len(ticket), "cfg_sha256": hex.EncodeToString(cfgHash[:]), "login_sha256": hex.EncodeToString(ticketHash[:]), "provider": provider}
+	meta := map[string]any{"appid": id, "app_name": appName, "game_type": kind, "entry_empty": entry == "", "minted_at": time.Now().Format("2006-01-02 15:04:05"), "cfg_bytes": len(cfg), "f27_bytes": len(f27), "login_buffer_chars": len(ticket), "cfg_sha256": hex.EncodeToString(cfgHash[:]), "login_sha256": hex.EncodeToString(ticketHash[:]), "provider": provider}
 	// Publish a directory only after all responses and formats pass. An existing
 	// session directory is never reused, preventing a mixed old/new ticket pair.
 	dest, err = filepath.Abs(dest)
