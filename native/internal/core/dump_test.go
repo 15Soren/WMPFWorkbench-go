@@ -246,6 +246,10 @@ func TestAccountsAreKeyedByChannelIdentity(t *testing.T) {
 						"providerName": "应用宝", "nickName": "同一人", "online": true, "current": true},
 					{"openid": "owSAME", "identity": "pcmgr:42", "provider": "pcmgr",
 						"providerName": "电脑管家", "nickName": "同一人", "online": true},
+					// A PC Manager account may carry no WeChat openid at all; it
+					// must still be listed and selectable.
+					{"openid": "", "identity": "pcmgr:99", "provider": "pcmgr",
+						"providerName": "电脑管家", "nickName": "管家账号", "online": true},
 				}}})
 	})
 	defer srv.Close()
@@ -258,7 +262,7 @@ func TestAccountsAreKeyedByChannelIdentity(t *testing.T) {
 	if !ok {
 		t.Fatalf("accounts not mapped: %#v", out.(map[string]any)["accounts"])
 	}
-	if len(accounts) != 2 {
+	if len(accounts) != 3 {
 		t.Fatalf("accounts=%v", accounts)
 	}
 	// The same openid on two channels must still be two selectable rows.

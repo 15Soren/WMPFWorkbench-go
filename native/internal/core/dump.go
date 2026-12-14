@@ -226,9 +226,11 @@ func (s *Service) LoginQRPoll(ctx context.Context, sid string) (map[string]any, 
 	if status == "scanned" {
 		status = "authorized"
 	}
-	if status == "confirmed" && r.OpenID != "" {
+	if status == "confirmed" {
 		// The confirmed account is already stored; read it back so the cached
-		// identity carries its channel-scoped key, not just the openid.
+		// identity carries its channel-scoped key, not just the openid. A PC
+		// Manager account has no WeChat openid, so the check response alone is
+		// not enough to identify it.
 		id, provider, providerName := r.OpenID, "", ""
 		if st, err := s.Dump.Status(ctx); err == nil && st.Account != nil {
 			if ref := st.Account.Ref(); ref != "" {
@@ -236,14 +238,16 @@ func (s *Service) LoginQRPoll(ctx context.Context, sid string) (map[string]any, 
 			}
 			provider, providerName = st.Account.Provider, st.Account.ProviderName
 		}
-		_, _ = s.Config.Update(ctx, map[string]any{"selected_account": id})
-		// Cache identity: the QR session is consumed on confirm, so the final
-		// QRConfirm step must NOT call CheckQR again.
-		s.mu.Lock()
-		s.lastQRIdentity = map[string]any{"id": id, "openid": r.OpenID,
-			"nickname": r.NickName, "avatar": r.Avatar, "status": "confirmed",
-			"provider": provider, "provider_name": providerName}
-		s.mu.Unlock()
+		if id != "" {
+			_, _ = s.Config.Update(ctx, map[string]any{"selected_account": id})
+			// Cache identity: the QR session is consumed on confirm, so the final
+			// QRConfirm step must NOT call CheckQR again.
+			s.mu.Lock()
+			s.lastQRIdentity = map[string]any{"id": id, "openid": r.OpenID,
+				"nickname": r.NickName, "avatar": r.Avatar, "status": "confirmed",
+				"provider": provider, "provider_name": providerName}
+			s.mu.Unlock()
+		}
 	}
 	return map[string]any{"status": status, "state": status, "code": status,
 		"nickname": r.NickName, "avatar": r.Avatar, "openid": r.OpenID, "message": r.Message}, nil
@@ -363,13 +367,15 @@ func (s *Service) dumpAccountForStatus(ctx context.Context) (any, error) {
 		return row
 	}
 	accounts := []map[string]any{}
+	// Key by the channel identity, not the openid: a PC Manager account has no
+	// WeChat openid at all, and filtering on it would hide that account.
 	if len(st.Accounts) > 0 {
 		for _, a := range st.Accounts {
-			if a.OpenID != "" {
+			if a.Ref() != "" {
 				accounts = append(accounts, view(a))
 			}
 		}
-	} else if st.Account != nil && st.Account.OpenID != "" {
+	} else if st.Account != nil && st.Account.Ref() != "" {
 		accounts = append(accounts, view(*st.Account))
 	}
 	out := s.loginStatusShell(selected, nil)
