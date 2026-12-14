@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -29,8 +30,16 @@ func TestStatusAndLoginQR(t *testing.T) {
 			if r.Method != http.MethodPost {
 				t.Errorf("QR method=%s", r.Method)
 			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("QR body: %v", err)
+			}
+			if body["product"] != "gameassist" {
+				t.Errorf("QR product=%v, want gameassist", body["product"])
+			}
 			_ = json.NewEncoder(w).Encode(envOK("ilink login qr", map[string]any{
 				"sessionId": "s1", "qrContent": "https://open.weixin.qq.com/connect/qrcode/s1", "qrImage": "data:image/jpeg;base64,xx", "expiresIn": 240,
+				"product": "gameassist", "channelName": "手游助手",
 			}))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -43,9 +52,12 @@ func TestStatusAndLoginQR(t *testing.T) {
 	if err != nil || st.Account == nil || !st.Account.Online {
 		t.Fatalf("status: %+v err=%v", st, err)
 	}
-	q, err := c.LoginQR(ctx)
+	q, err := c.LoginQR(ctx, "gameassist")
 	if err != nil || q.SessionID != "s1" || q.ExpiresIn != 240 {
 		t.Fatalf("qr: %+v err=%v", q, err)
+	}
+	if q.Product != "gameassist" || q.ChannelName != "手游助手" {
+		t.Fatalf("channel fields missing: %+v", q)
 	}
 }
 
@@ -202,4 +214,77 @@ func TestSubscribeEventsParsesSSE(t *testing.T) {
 		t.Fatalf("second event = %+v", p2)
 	}
 	cancel()
+}
+
+func TestChannelsAndAccountReferences(t *testing.T) {
+	var selectBody, deletePath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == channelsPath:
+			_ = json.NewEncoder(w).Encode(envOK("ilink channels", map[string]any{
+				"channels": []map[string]any{
+					{"id": "appstore", "name": "应用宝", "available": true, "default": true},
+					{"id": "pcmgr", "name": "电脑管家", "available": true},
+				},
+			}))
+		case r.URL.Path == selectPath:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			selectBody, _ = body["identity"].(string)
+			_ = json.NewEncoder(w).Encode(envOK("ilink account select", map[string]any{"selected": true}))
+		case strings.HasPrefix(r.URL.Path, "/api/ilink/account/"):
+			deletePath = r.URL.EscapedPath()
+			_ = json.NewEncoder(w).Encode(envOK("ilink account delete one", map[string]any{"deleted": true}))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	c := New(Options{BaseURL: srv.URL})
+	ctx := context.Background()
+
+	channels, err := c.Channels(ctx)
+	if err != nil || len(channels) != 2 || channels[0].ID != "appstore" || !channels[0].Default {
+		t.Fatalf("channels=%+v err=%v", channels, err)
+	}
+
+	if err := c.SelectAccount(ctx, "pcmgr:42"); err != nil {
+		t.Fatal(err)
+	}
+	if selectBody != "pcmgr:42" {
+		t.Fatalf("select identity=%q", selectBody)
+	}
+
+	if err := c.DeleteAccount(ctx, "pcmgr:42"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(deletePath, "pcmgr") {
+		t.Fatalf("delete path=%q", deletePath)
+	}
+
+	// A sidecar that predates channels only has the openid, and the openid is
+	// what the account endpoints must then receive.
+	old := AccountView{OpenID: "owOLD"}
+	if old.Ref() != "owOLD" {
+		t.Fatalf("legacy ref=%q", old.Ref())
+	}
+	withChannel := AccountView{OpenID: "owOLD", Identity: "appstore:owOLD", Provider: "appstore"}
+	if withChannel.Ref() != "appstore:owOLD" {
+		t.Fatalf("channel ref=%q", withChannel.Ref())
+	}
+}
+
+func TestLoginQRWithoutAProductSendsAnEmptyBody(t *testing.T) {
+	var raw map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		_ = json.NewEncoder(w).Encode(envOK("ilink login qr", map[string]any{"sessionId": "s1"}))
+	}))
+	defer srv.Close()
+	if _, err := New(Options{BaseURL: srv.URL}).LoginQR(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["product"]; ok {
+		t.Fatalf("an empty product must not be sent: %+v", raw)
+	}
 }

@@ -39,6 +39,9 @@ const (
 	keepAlivePath = "/api/ilink/account/keepalive"
 	loginQRPath   = "/api/ilink/login/qr"
 	loginCheck    = "/api/ilink/login/check"
+	channelsPath  = "/api/ilink/channels"
+	accountsPath  = "/api/ilink/accounts"
+	selectPath    = "/api/ilink/account/select"
 	downloadPath  = "/api/ilink/download"
 	recentPath    = "/api/ilink/recent"
 	// exeName is the sidecar binary. It ships inside the release bundle
@@ -104,16 +107,39 @@ type Envelope struct {
 }
 
 // AccountView is one account as reported by the sidecar's status/accounts API.
+//
+// Accounts are keyed by (provider, identity): the same WeChat account may be
+// signed in on several channels at once, and each is its own account row.
 type AccountView struct {
-	NickName    string `json:"nickName"`
-	Avatar      string `json:"avatar"`
-	Status      string `json:"status"`
-	StatusEn    string `json:"statusEn"`
-	Online      bool   `json:"online"`
-	OpenID      string `json:"openid"`
-	LastRefresh int64  `json:"lastRefreshAt"`
-	UpdatedAt   int64  `json:"updatedAt"`
-	Current     bool   `json:"current"`
+	NickName     string `json:"nickName"`
+	Avatar       string `json:"avatar"`
+	Status       string `json:"status"`
+	StatusEn     string `json:"statusEn"`
+	Online       bool   `json:"online"`
+	OpenID       string `json:"openid"`
+	Provider     string `json:"provider"`
+	ProviderName string `json:"providerName"`
+	Identity     string `json:"identity"`
+	LastRefresh  int64  `json:"lastRefreshAt"`
+	UpdatedAt    int64  `json:"updatedAt"`
+	Current      bool   `json:"current"`
+}
+
+// Ref is the key the account endpoints take. Sidecars that know channels report
+// an identity (`appstore:<openid>`); older ones only have the openid.
+func (a AccountView) Ref() string {
+	if ref := strings.TrimSpace(a.Identity); ref != "" {
+		return ref
+	}
+	return a.OpenID
+}
+
+// ChannelOption is one login channel the sidecar can mint a QR code for.
+type ChannelOption struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
+	Default   bool   `json:"default"`
 }
 
 // Status is the public account state returned by /api/ilink/status.
@@ -135,10 +161,12 @@ type KeepAliveResult struct {
 
 // LoginQR is the response of /api/ilink/login/qr.
 type LoginQR struct {
-	SessionID string `json:"sessionId"`
-	QRContent string `json:"qrContent"`
-	QRImage   string `json:"qrImage"`
-	ExpiresIn int    `json:"expiresIn"`
+	SessionID   string `json:"sessionId"`
+	QRContent   string `json:"qrContent"`
+	QRImage     string `json:"qrImage"`
+	ExpiresIn   int    `json:"expiresIn"`
+	Product     string `json:"product"`
+	ChannelName string `json:"channelName"`
 }
 
 // LoginCheck is the response of /api/ilink/login/check.
@@ -598,12 +626,30 @@ func (c *Client) KeepAlive(ctx context.Context) (KeepAliveResult, error) {
 	return out, err
 }
 
-// LoginQR creates a QR login session. It fetches a code from the remote
-// service and can take >10s on a slow network, so it uses a longer timeout.
-func (c *Client) LoginQR(ctx context.Context) (LoginQR, error) {
+// LoginQR creates a QR login session on one channel. An empty product means the
+// sidecar's default (App Store), which is also what a sidecar predating channels
+// understands. It fetches a code from the remote service and can take >10s on a
+// slow network, so it uses a longer timeout.
+func (c *Client) LoginQR(ctx context.Context, product string) (LoginQR, error) {
+	body := map[string]any{}
+	if name := strings.TrimSpace(product); name != "" {
+		body["product"] = name
+	}
 	var q LoginQR
-	err := c.doTimeout(ctx, http.MethodPost, loginQRPath, map[string]any{}, &q, 60*time.Second)
+	err := c.doTimeout(ctx, http.MethodPost, loginQRPath, body, &q, 60*time.Second)
 	return q, err
+}
+
+// Channels lists the login channels this sidecar supports. A sidecar built
+// before channels answers 404, and the caller keeps its single default.
+func (c *Client) Channels(ctx context.Context) ([]ChannelOption, error) {
+	var out struct {
+		Channels []ChannelOption `json:"channels"`
+	}
+	if err := c.do(ctx, http.MethodGet, channelsPath, nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Channels, nil
 }
 
 // CheckQR polls a QR login session. The server implements this as a long poll
@@ -619,20 +665,25 @@ func (c *Client) Accounts(ctx context.Context) ([]AccountView, error) {
 	var out struct {
 		Accounts []AccountView `json:"accounts"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/api/ilink/accounts", nil, &out); err != nil {
+	if err := c.do(ctx, http.MethodGet, accountsPath, nil, &out); err != nil {
 		return nil, err
 	}
 	return out.Accounts, nil
 }
 
-// SelectAccount makes a remembered account current.
-func (c *Client) SelectAccount(ctx context.Context, openid string) error {
-	return c.do(ctx, http.MethodPost, "/api/ilink/account/select", map[string]any{"openid": openid}, nil)
+// SelectAccount makes a remembered account current. The reference may be a
+// channel identity (`appstore:<openid>`) or a bare openid; both fields are sent
+// so a sidecar that predates channels still understands the openid.
+func (c *Client) SelectAccount(ctx context.Context, ref string) error {
+	ref = strings.TrimSpace(ref)
+	body := map[string]any{"identity": ref, "openid": ref}
+	return c.do(ctx, http.MethodPost, selectPath, body, nil)
 }
 
-// DeleteAccount removes one remembered account by openid.
-func (c *Client) DeleteAccount(ctx context.Context, openid string) error {
-	return c.do(ctx, http.MethodDelete, "/api/ilink/account/"+url.PathEscape(openid), nil, nil)
+// DeleteAccount removes one remembered account by reference (identity or openid).
+func (c *Client) DeleteAccount(ctx context.Context, ref string) error {
+	ref = strings.TrimSpace(ref)
+	return c.do(ctx, http.MethodDelete, "/api/ilink/account/"+url.PathEscape(ref), nil, nil)
 }
 
 // Download exports a mini program's packages from the remote service.

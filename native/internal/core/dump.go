@@ -177,7 +177,7 @@ func (s *Service) LoginQRCreate(ctx context.Context) (map[string]any, error) {
 	if err := s.Dump.Ensure(ctx); err != nil {
 		return nil, err
 	}
-	q, err := s.Dump.LoginQR(ctx)
+	q, err := s.Dump.LoginQR(ctx, "")
 	if err != nil {
 		return nil, err
 	}
