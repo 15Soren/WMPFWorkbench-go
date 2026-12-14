@@ -417,6 +417,14 @@ func (b *Backend) ExportStatus(action, taskID string, limit int) (any, error) {
 	})
 }
 
+// hiddenGUIProviders are channels supported by the sidecar but intentionally
+// not exposed in the desktop GUI yet (QQ Browser has no launch-ticket chain).
+var hiddenGUIProviders = map[string]bool{"qqbrowser": true}
+
+func guiProviderHidden(provider string) bool {
+	return hiddenGUIProviders[strings.ToLower(strings.TrimSpace(provider))]
+}
+
 // LoginStatus returns masked account information plus service state. Failures
 // are logged in full so "logged in but no accounts" is diagnosable from the GUI.
 func (b *Backend) LoginStatus() (any, error) {
@@ -435,6 +443,19 @@ func (b *Backend) LoginStatus() (any, error) {
 				accounts = append(accounts, item)
 			}
 		}
+		visible := make([]any, 0, len(accounts))
+		for _, item := range accounts {
+			if acc, ok := item.(map[string]any); ok {
+				if provider, _ := acc["provider"].(string); guiProviderHidden(provider) {
+					continue
+				}
+			}
+			visible = append(visible, item)
+		}
+		if _, ok := row["accounts"]; ok {
+			row["accounts"] = visible
+		}
+		accounts = visible
 		ids := make([]string, 0, len(accounts))
 		for _, item := range accounts {
 			if acc, ok := item.(map[string]any); ok {
@@ -612,6 +633,9 @@ func (b *Backend) QRCreate(channel string) (any, error) {
 	b.qrLastState = ""
 	b.mu.Unlock()
 	channel = strings.TrimSpace(channel)
+	if guiProviderHidden(channel) {
+		return nil, fmt.Errorf("该登录渠道暂未开放")
+	}
 	if channel == "" {
 		b.logf("正在生成登录二维码…")
 	} else {
@@ -642,6 +666,9 @@ func (b *Backend) LoginChannels() (any, error) {
 	}
 	items := make([]map[string]any, 0, len(channels))
 	for _, channel := range channels {
+		if guiProviderHidden(channel.ID) {
+			continue
+		}
 		items = append(items, map[string]any{
 			"id": channel.ID, "name": channel.Name,
 			"available": channel.Available, "default": channel.Default,

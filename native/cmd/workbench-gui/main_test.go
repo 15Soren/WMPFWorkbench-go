@@ -63,6 +63,17 @@ func TestToolsTogglePersists(t *testing.T) {
 	}
 }
 
+func TestHiddenGUIProvidersExcludeQQBrowser(t *testing.T) {
+	if !guiProviderHidden("qqbrowser") || !guiProviderHidden(" QQBrowser ") {
+		t.Fatal("qbbrowser must be hidden in the GUI")
+	}
+	for _, visible := range []string{"", "appstore", "pcmgr", "gameassist"} {
+		if guiProviderHidden(visible) {
+			t.Fatalf("provider %q must stay visible in the GUI", visible)
+		}
+	}
+}
+
 func TestSearchEmptyKeywordDoesNotHitNetwork(t *testing.T) {
 	b := fixtureBackend(t)
 	out, err := b.Search("  ", "online", 30)
