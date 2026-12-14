@@ -280,3 +280,18 @@ func TestDumpAccountNormalizesGameAssistProvider(t *testing.T) {
 		t.Fatalf("env account=%v", env["account"])
 	}
 }
+
+func TestDumpAccountKeepsPCManagerNativeCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pcmgr.json")
+	raw := `{"provider":"pcmgr","identity":"pcmgr:42","nick_name":"管家","state":"online","openid":"owPM","session":{"launch_buffer":"PBUF","credentials":{"open_id":"owPM","login_type":"WX","extra":{"account_id":"42","loginkey":"KEY","client_guid":"abcdef0123456789abcdef0123456789"}}}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, creds, err := readDumpAccountFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds["account_id"] != "42" || creds["loginkey"] != "KEY" || creds["client_guid"] != "abcdef0123456789abcdef0123456789" {
+		t.Fatalf("pcmgr native credentials missing: %v", creds)
+	}
+}

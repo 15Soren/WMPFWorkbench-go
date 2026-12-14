@@ -198,17 +198,32 @@ func TestPostRetriesTransportFailure(t *testing.T) {
 }
 
 func TestRequireLaunchableProvider(t *testing.T) {
-	for _, provider := range []string{"", "appstore", "gameassist"} {
+	for _, provider := range []string{"", "appstore", "gameassist", "pcmgr"} {
 		session := account.Session{Pairs: map[string]string{"provider": provider}}
 		if err := requireLaunchableProvider(session); err != nil {
 			t.Fatalf("provider %q should be launchable: %v", provider, err)
 		}
 	}
-	for _, provider := range []string{"pcmgr", "qbbrowser"} {
+	for _, provider := range []string{"qbbrowser"} {
 		session := account.Session{Pairs: map[string]string{"provider": provider}}
 		err := requireLaunchableProvider(session)
 		if err == nil || !strings.Contains(err.Error(), "请切换到应用宝账号") {
 			t.Fatalf("provider %q must be refused with a clear message, got %v", provider, err)
 		}
+	}
+}
+
+func TestBuildConfigForHostUsesChannelIdentity(t *testing.T) {
+	cfg, _, err := BuildConfigForHost(testID, "wx5cd60c5d4817a188", map[string]any{
+		"iv": "IV", "data": "DATA", "timestamp": "123", "authtag": "TAG",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(cfg, []byte("wx5cd60c5d4817a188")) || bytes.Contains(cfg, []byte("wxd44977328b36e647")) {
+		t.Fatalf("launch config does not carry the channel host: %x", cfg)
+	}
+	if _, _, err := BuildConfigForHost(testID, "bad", map[string]any{"iv": "IV", "data": "DATA", "timestamp": "123", "authtag": "TAG"}); err == nil {
+		t.Fatal("invalid host appid must be refused")
 	}
 }

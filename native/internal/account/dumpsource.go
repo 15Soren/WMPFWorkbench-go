@@ -18,13 +18,14 @@ var dumpTokensMu sync.Mutex
 // Dump account file: wxapkg-dump stores the full native iLink session
 // (credentials + login_buffer) in <remote-home>/account.json with schema=2.
 type dumpCredentials struct {
-	AccessToken  string     `json:"access_token"`
-	OpenID       string     `json:"open_id"`
-	RefreshToken string     `json:"refresh_token"`
-	LoginType    string     `json:"login_type"`
-	Scope        string     `json:"scope"`
-	ExpiresIn    int64      `json:"expires_in"`
-	Cookies      [][]string `json:"cookies"`
+	AccessToken  string         `json:"access_token"`
+	OpenID       string         `json:"open_id"`
+	RefreshToken string         `json:"refresh_token"`
+	LoginType    string         `json:"login_type"`
+	Scope        string         `json:"scope"`
+	ExpiresIn    int64          `json:"expires_in"`
+	Cookies      [][]string     `json:"cookies"`
+	Extra        map[string]any `json:"extra"`
 }
 
 type dumpAccountFile struct {
@@ -270,6 +271,13 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 		"device_key": deviceKey,
 		"provider":   provider, "identity": identity,
 	}
+	// PC Manager signs its native commands with these channel credentials; they
+	// live in the sidecar's `extra` object rather than the OAuth token fields.
+	for _, key := range []string{"account_id", "loginkey", "client_guid"} {
+		if v := strings.TrimSpace(text(u.Extra[key])); v != "" {
+			creds[key] = v
+		}
+	}
 	pairs := map[string]string{}
 	for _, kv := range u.Cookies {
 		if len(kv) == 2 && kv[0] != "" {
@@ -350,10 +358,13 @@ func (c *Client) dumpSessionFor(ctx context.Context, accountID string) (Session,
 			pairs[k], _ = url.PathUnescape(v)
 		}
 	}
-	for _, k := range []string{"openid", "accesstoken", "refreshtoken", "guid", "scope", "logintype", "device_key", "provider", "identity"} {
+	for _, k := range []string{"openid", "accesstoken", "refreshtoken", "guid", "scope", "logintype", "device_key", "provider", "identity", "account_id", "loginkey", "client_guid"} {
 		if v, ok := creds[k]; ok {
 			pairs[k] = text(v)
 		}
+	}
+	if pairs["guid"] == "" && pairs["client_guid"] != "" {
+		pairs["guid"] = pairs["client_guid"]
 	}
 	chunks := []string{}
 	for k, v := range pairs {

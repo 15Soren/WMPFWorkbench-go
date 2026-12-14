@@ -59,6 +59,7 @@ type Client struct {
 	Session         func(context.Context) (account.Session, error)
 	HTTP            *http.Client
 	Endpoint        string
+	PcmgrEndpoint   string
 	refreshMu       sync.Mutex
 	refreshInFlight map[string]*refreshFlight
 	recentRefreshes map[string]recentRefresh
@@ -84,7 +85,7 @@ func newLaunchHTTPClient() *http.Client {
 }
 
 func New(a *account.Client) *Client {
-	c := &Client{HTTP: newLaunchHTTPClient(), Endpoint: "https://yybadaccess.3g.qq.com"}
+	c := &Client{HTTP: newLaunchHTTPClient(), Endpoint: "https://yybadaccess.3g.qq.com", PcmgrEndpoint: pcmgrNativeURL}
 	if a != nil {
 		c.Session = a.Session
 	}
@@ -104,10 +105,17 @@ func field(num uint64, value []byte) []byte {
 	return append(out, value...)
 }
 func BuildConfig(id string, encrypted map[string]any) ([]byte, []byte, error) {
-	if !app.AppID.MatchString(id) {
+	return BuildConfigForHost(id, "wxd44977328b36e647", encrypted)
+}
+
+// BuildConfigForHost builds a launch config whose f27 host identity is supplied
+// by the channel's launch-parameter response (App Store: wxd449..., PC Manager:
+// wx5cd60...).
+func BuildConfigForHost(id, hostAppID string, encrypted map[string]any) ([]byte, []byte, error) {
+	if !app.AppID.MatchString(id) || !app.AppID.MatchString(hostAppID) {
 		return nil, nil, errors.New("invalid appid")
 	}
-	f27 := field(1, []byte("wxd44977328b36e647"))
+	f27 := field(1, []byte(hostAppID))
 	for i, key := range []string{"iv", "data", "timestamp", "authtag"} {
 		v, ok := encrypted[key].(string)
 		if !ok || v == "" || len(v) > 4<<20 {
@@ -603,16 +611,12 @@ func (c *Client) MintLaunch(ctx context.Context, id, entry, dest string) (map[st
 }
 
 // requireLaunchableProvider rejects accounts whose login ticket belongs to
-// another host appid than the App Store WMPF host this workbench runs. PC
-// Manager and QQ Browser tickets are minted for their own hosts, the host
-// rejects them, and the follow-up manual login ticket can only be minted with an
-// App Store token those channels do not have.
+// another host appid than the workbench runtime can drive. QQ Browser tickets
+// are minted for its own host and it has no launch-parameter issuing chain.
 func requireLaunchableProvider(session account.Session) error {
 	switch strings.TrimSpace(session.Pairs["provider"]) {
-	case "", "appstore", "gameassist":
+	case "", "appstore", "gameassist", "pcmgr":
 		return nil
-	case "pcmgr":
-		return errors.New("电脑管家账号的票据属于电脑管家宿主，工作台无法用它启动小程序；请切换到应用宝账号再启动")
 	case "qbbrowser":
 		return errors.New("QQ 浏览器账号的票据属于 QQ 浏览器宿主，工作台无法用它启动小程序；请切换到应用宝账号再启动")
 	default:
@@ -634,6 +638,7 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	if err := requireLaunchableProvider(session); err != nil {
 		return nil, err
 	}
+	loginProvider := strings.TrimSpace(session.Pairs["provider"])
 	var info map[string]any
 	if cached, ok := c.getCachedListing(id); ok && cached.Listed && len(cached.Detail) > 0 {
 		info = cached.Detail
@@ -666,11 +671,22 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	if kind != 2 && kind != 3 {
 		return nil, errors.New("服务端详情未提供有效的小程序类型")
 	}
-	encrypted, err := c.post(ctx, session, "/v3/pcyyb_encrypt_wx_mini_program_launch_param", map[string]any{"app_id": id, "entry_url": entry, "host_scene": "2100100018"}, "pc_yyb", "84e752c6ed95c057", "df683a7f1c814b4f")
-	if err != nil {
-		return nil, err
+	var encrypted map[string]any
+	hostAppID := "wxd44977328b36e647"
+	if loginProvider == "pcmgr" {
+		encrypted, err = pcmgrFetchLaunchData(ctx, c, session, id, entry)
+		if err != nil {
+			return nil, err
+		}
+		hostAppID = text(encrypted["appid"])
+	} else {
+		launch, err := c.post(ctx, session, "/v3/pcyyb_encrypt_wx_mini_program_launch_param", map[string]any{"app_id": id, "entry_url": entry, "host_scene": "2100100018"}, "pc_yyb", "84e752c6ed95c057", "df683a7f1c814b4f")
+		if err != nil {
+			return nil, err
+		}
+		encrypted = object(launch["encrypt_param"])
 	}
-	cfg, f27, err := BuildConfig(id, object(encrypted["encrypt_param"]))
+	cfg, f27, err := BuildConfigForHost(id, hostAppID, encrypted)
 	if err != nil {
 		return nil, err
 	}
@@ -693,22 +709,30 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	if includeTicket {
 		ticket = session.LoginBuffer
 		if freshTicket || ticket == "" {
-			if session.SDKToken == "" {
-				return nil, errors.New("PCSDK token 缺失")
-			}
-			buf, err := c.mintBuffer(ctx, session, session.SDKToken)
-			if err != nil {
-				// access_token expiry is the common case for a long-lived dump
-				// account; refresh once and retry, mirroring wxapkg-dump's login
-				// flow (which refreshes before minting the buffer).
-				if isTokenExpired(err) {
-					if rerr := c.refreshAndApply(ctx, &session); rerr != nil {
-						return nil, fmt.Errorf("access_token 已过期且刷新失败: %w", rerr)
-					}
-					buf, err = c.mintBuffer(ctx, session, session.SDKToken)
-				}
+			var buf string
+			if loginProvider == "pcmgr" {
+				buf, err = pcmgrFetchLoginBuffer(ctx, c, session)
 				if err != nil {
 					return nil, err
+				}
+			} else {
+				if session.SDKToken == "" {
+					return nil, errors.New("PCSDK token 缺失")
+				}
+				buf, err = c.mintBuffer(ctx, session, session.SDKToken)
+				if err != nil {
+					// access_token expiry is the common case for a long-lived dump
+					// account; refresh once and retry, mirroring wxapkg-dump's login
+					// flow (which refreshes before minting the buffer).
+					if isTokenExpired(err) {
+						if rerr := c.refreshAndApply(ctx, &session); rerr != nil {
+							return nil, fmt.Errorf("access_token 已过期且刷新失败: %w", rerr)
+						}
+						buf, err = c.mintBuffer(ctx, session, session.SDKToken)
+					}
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
 			ticket = buf
@@ -778,19 +802,28 @@ func (c *Client) MintLoginBuffer(ctx context.Context, dest string, fresh bool) e
 	}
 	ticket := session.LoginBuffer
 	if fresh || ticket == "" {
-		if session.SDKToken == "" {
-			return errors.New("PCSDK token 缺失")
-		}
-		buf, err := c.mintBuffer(ctx, session, session.SDKToken)
-		if err != nil {
-			if isTokenExpired(err) {
-				if rerr := c.refreshAndApply(ctx, &session); rerr != nil {
-					return fmt.Errorf("access_token 已过期且刷新失败: %w", rerr)
-				}
-				buf, err = c.mintBuffer(ctx, session, session.SDKToken)
-			}
+		loginProvider := strings.TrimSpace(session.Pairs["provider"])
+		var buf string
+		if loginProvider == "pcmgr" {
+			buf, err = pcmgrFetchLoginBuffer(ctx, c, session)
 			if err != nil {
 				return err
+			}
+		} else {
+			if session.SDKToken == "" {
+				return errors.New("PCSDK token 缺失")
+			}
+			buf, err = c.mintBuffer(ctx, session, session.SDKToken)
+			if err != nil {
+				if isTokenExpired(err) {
+					if rerr := c.refreshAndApply(ctx, &session); rerr != nil {
+						return fmt.Errorf("access_token 已过期且刷新失败: %w", rerr)
+					}
+					buf, err = c.mintBuffer(ctx, session, session.SDKToken)
+				}
+				if err != nil {
+					return err
+				}
 			}
 		}
 		ticket = buf
