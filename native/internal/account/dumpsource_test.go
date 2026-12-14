@@ -141,3 +141,90 @@ func TestAccountKeyAndSessionFor(t *testing.T) {
 		t.Fatalf("account A unexpectedly modified: %+v", sA)
 	}
 }
+
+func TestDumpAccountReadsChannelCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	// A PC Manager account: no WeChat openid, no OAuth access token, only a ticket.
+	raw := `{"schema":3,"account":{"provider":"pcmgr","identity":"pcmgr:42","openid":"","nick_name":"管家","state":"online","session":{"login_buffer":"AUTHBUF","launch_buffer":"LAUNCHBUF","credentials":{"open_id":"owBIND","logintype":"WX"}}}}`
+	path := filepath.Join(home, "account.json")
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env, creds, err := readDumpAccountFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["launch_buffer"] != "LAUNCHBUF" || env["login_buffer"] != "LAUNCHBUF" {
+		t.Fatalf("buffer not taken from launch_buffer: %v", env)
+	}
+	acc, _ := env["account"].(map[string]any)
+	if acc["id"] != "pcmgr:42" || acc["provider"] != "pcmgr" {
+		t.Fatalf("channel identity missing: %v", acc)
+	}
+	if creds["openid"] != "owBIND" {
+		t.Fatalf("creds=%v", creds)
+	}
+}
+
+func TestDumpAccountForFindsTheSelectedChannel(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	accounts := filepath.Join(home, "accounts")
+	if err := os.MkdirAll(accounts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	appstore := `{"schema":3,"account":{"provider":"appstore","identity":"appstore:owA","openid":"owA","session":{"launch_buffer":"ABUF","credentials":{"access_token":"A","open_id":"owA"}}}}`
+	pcmgr := `{"schema":3,"account":{"provider":"pcmgr","identity":"pcmgr:42","session":{"launch_buffer":"PBUF","credentials":{"open_id":"owB"}}}}`
+	if err := os.WriteFile(filepath.Join(accounts, "appstore-appstore_owA.json"), []byte(appstore), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(accounts, "pcmgr-pcmgr_42.json"), []byte(pcmgr), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "account.json"), []byte(appstore), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.New(filepath.Join(t.TempDir(), "config.json"))
+	env, _, err := readDumpAccountFor(cfg, "pcmgr:42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["launch_buffer"] != "PBUF" {
+		t.Fatalf("wrong account file picked: %v", env)
+	}
+	// An openid still addresses the same row.
+	env, _, err = readDumpAccountFor(cfg, "owA")
+	if err != nil || env["launch_buffer"] != "ABUF" {
+		t.Fatalf("openid lookup failed: %v %v", env, err)
+	}
+}
+
+func TestPersistDumpTokensWritesChannelCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	raw := `{"schema":3,"account":{"provider":"appstore","identity":"appstore:owT","openid":"owT","session":{"launch_buffer":"BUF","credentials":{"access_token":"OLD","refresh_token":"OLDREF","cookies":[["accesstoken","OLD"]]}}}}`
+	path := filepath.Join(home, "account.json")
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PersistDumpTokens("NEW", "NEWREF"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	session := parsed["account"].(map[string]any)["session"].(map[string]any)
+	creds := session["credentials"].(map[string]any)
+	if creds["access_token"] != "NEW" || creds["refresh_token"] != "NEWREF" {
+		t.Fatalf("credentials not updated: %v", creds)
+	}
+	if _, ok := session["ual"]; ok {
+		t.Fatal("a legacy ual object must not be invented")
+	}
+}

@@ -653,15 +653,20 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	if err != nil {
 		return nil, err
 	}
-	scoped := false
+	// An empty scope means the channel hands over a login ticket instead of an
+	// App Store token (PC Manager, QQ Browser): the ticket already carries the
+	// authorization, so the OAuth scope check only applies when one is reported.
 	scope := strings.ReplaceAll(session.SDKScope, "%2C", ",")
-	for _, s := range strings.Split(scope, ",") {
-		if strings.TrimSpace(s) == "snsapi_runtime_pcsdk" {
-			scoped = true
+	if strings.TrimSpace(scope) != "" {
+		scoped := false
+		for _, s := range strings.Split(scope, ",") {
+			if strings.TrimSpace(s) == "snsapi_runtime_pcsdk" {
+				scoped = true
+			}
 		}
-	}
-	if !scoped {
-		return nil, errors.New("需要实际 PCSDK 授权")
+		if !scoped {
+			return nil, errors.New("需要实际 PCSDK 授权")
+		}
 	}
 	ticket := ""
 	if includeTicket {

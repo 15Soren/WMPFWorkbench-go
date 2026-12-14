@@ -42,7 +42,7 @@ func InspectDumpAccount() DumpAccountInfo {
 	out.State = f.Account.State
 	out.OpenID = f.Account.OpenID
 	out.NickName = f.Account.NickName
-	u := f.Account.Session.UAL
+	u := f.credentials()
 	out.HasAccessToken = u.AccessToken != ""
 	out.HasRefreshToken = u.RefreshToken != ""
 	out.HasLoginBuffer = f.Account.Session.LoginBuffer != ""

@@ -17,6 +17,16 @@ var dumpTokensMu sync.Mutex
 
 // Dump account file: wxapkg-dump stores the full native iLink session
 // (credentials + login_buffer) in <remote-home>/account.json with schema=2.
+type dumpCredentials struct {
+	AccessToken  string     `json:"access_token"`
+	OpenID       string     `json:"open_id"`
+	RefreshToken string     `json:"refresh_token"`
+	LoginType    string     `json:"login_type"`
+	Scope        string     `json:"scope"`
+	ExpiresIn    int64      `json:"expires_in"`
+	Cookies      [][]string `json:"cookies"`
+}
+
 type dumpAccountFile struct {
 	Schema  int `json:"schema"`
 	Account struct {
@@ -24,22 +34,27 @@ type dumpAccountFile struct {
 		Avatar   string `json:"avatar"`
 		State    string `json:"state"`
 		OpenID   string `json:"openid"`
-		Device   string `json:"device"` // device_key used to mint the login buffer (wxapkg-dump uses "default")
+		Identity string `json:"identity"` // channel-scoped account key (`appstore:<openid>`)
+		Provider string `json:"provider"` // login channel
+		Device   string `json:"device"`   // device_key used to mint the login buffer (wxapkg-dump uses "default")
 		Session  struct {
-			LoginBuffer  string `json:"login_buffer"`
-			LaunchBuffer string `json:"launch_buffer"`
-			ExpireTime   int64  `json:"expire_time"`
-			UAL          struct {
-				AccessToken  string     `json:"access_token"`
-				OpenID       string     `json:"open_id"`
-				RefreshToken string     `json:"refresh_token"`
-				LoginType    string     `json:"login_type"`
-				Scope        string     `json:"scope"`
-				ExpiresIn    int64      `json:"expires_in"`
-				Cookies      [][]string `json:"cookies"`
-			} `json:"ual"`
+			LoginBuffer  string          `json:"login_buffer"`
+			LaunchBuffer string          `json:"launch_buffer"`
+			ExpireTime   int64           `json:"expire_time"`
+			Credentials  dumpCredentials `json:"credentials"`
+			UAL          dumpCredentials `json:"ual"` // files written before channels existed
 		} `json:"session"`
 	} `json:"account"`
+}
+
+// credentials returns the token set, preferring the channel-aware field and
+// falling back to the pre-channel `ual` object.
+func (f dumpAccountFile) credentials() dumpCredentials {
+	c := f.Account.Session.Credentials
+	if c.AccessToken != "" || c.OpenID != "" || c.RefreshToken != "" || c.Scope != "" || len(c.Cookies) > 0 {
+		return c
+	}
+	return f.Account.Session.UAL
 }
 
 // RemoteHome returns the active wxapkg-dump account home. Product code sets
@@ -143,19 +158,52 @@ func readDumpAccountFor(cfg *config.Store, accountID string) (map[string]any, ma
 	if id == "" {
 		return readDumpAccount(cfg)
 	}
-	if env, creds, err := readDumpAccount(cfg); err == nil {
-		if strings.TrimSpace(text(creds["openid"])) == id {
-			return env, creds, nil
+	if env, creds, err := readDumpAccount(cfg); err == nil && accountMatchesID(id, env, creds) {
+		return env, creds, nil
+	}
+	// Per-account files are named by the sidecar (`provider-identity.json`), so
+	// the caller's key is matched against the contents instead of the file name.
+	dir := filepath.Join(dumpRemoteHome(), "accounts")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, errors.New("找不到该账号的授权文件，请重新登录")
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
 		}
-		if acc, ok := env["account"].(map[string]any); ok && strings.TrimSpace(text(acc["openid"])) == id {
+		env, creds, readErr := readDumpAccountFile(filepath.Join(dir, entry.Name()))
+		if readErr != nil {
+			continue
+		}
+		if accountMatchesID(id, env, creds) {
 			return env, creds, nil
 		}
 	}
-	name, ok := safeAccountFilename(id)
-	if !ok {
-		return nil, nil, errors.New("账号标识不合法")
+	return nil, nil, errors.New("找不到该账号的授权文件，请重新登录")
+}
+
+// accountMatchesID accepts every key a caller may hold: the channel identity
+// (`pcmgr:42`), the openid, or either spelling of the sidecar's account row.
+func accountMatchesID(id string, env, creds map[string]any) bool {
+	if strings.TrimSpace(text(creds["openid"])) == id {
+		return true
 	}
-	return readDumpAccountFile(filepath.Join(dumpRemoteHome(), "accounts", name))
+	acc, _ := env["account"].(map[string]any)
+	if acc == nil {
+		return false
+	}
+	for _, key := range []string{"id", "identity", "openid"} {
+		if strings.TrimSpace(text(acc[key])) == id {
+			return true
+		}
+	}
+	if provider := strings.TrimSpace(text(acc["provider"])); provider != "" {
+		if provider+":"+strings.TrimSpace(text(acc["openid"])) == id {
+			return true
+		}
+	}
+	return false
 }
 
 func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
@@ -167,10 +215,34 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		return nil, nil, errors.New("授权账号文件损坏")
 	}
-	if f.Account.Session.UAL.AccessToken == "" || f.Account.OpenID == "" {
+	u := f.credentials()
+	// The account key is channel-scoped; older files only carry the openid, and a
+	// PC Manager account may have no WeChat openid at all.
+	identity := strings.TrimSpace(f.Account.Identity)
+	if identity == "" {
+		identity = strings.TrimSpace(f.Account.OpenID)
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(u.OpenID)
+	}
+	if identity == "" {
 		return nil, nil, errors.New("授权账号未登录")
 	}
-	u := f.Account.Session.UAL
+	// `login_buffer` is the one-shot ticket ManualAuth already redeemed. New
+	// sidecars keep a second, untouched ticket in `launch_buffer`; older files
+	// do not have it, so keep the legacy fallback until the account is renewed.
+	launchBuffer := strings.TrimSpace(f.Account.Session.LaunchBuffer)
+	if launchBuffer == "" {
+		launchBuffer = strings.TrimSpace(f.Account.Session.LoginBuffer)
+	}
+	// Without a ticket there is nothing to launch with, whatever the token says.
+	if launchBuffer == "" {
+		return nil, nil, errors.New("授权账号缺少启动票据，请重新登录")
+	}
+	openID := strings.TrimSpace(u.OpenID)
+	if openID == "" {
+		openID = strings.TrimSpace(f.Account.OpenID)
+	}
 	deviceKey := strings.TrimSpace(f.Account.Device)
 	if deviceKey == "" {
 		deviceKey = "default" // wxapkg-dump hardcodes this when minting the buffer
@@ -180,7 +252,7 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 		expiresAt = time.Now().Unix() + u.ExpiresIn
 	}
 	creds := map[string]any{
-		"openid": u.OpenID, "accesstoken": u.AccessToken, "refreshtoken": u.RefreshToken,
+		"openid": openID, "accesstoken": u.AccessToken, "refreshtoken": u.RefreshToken,
 		"logintype": u.LoginType, "scope": strings.Trim(u.Scope, "\""), "appid": "wxd44977328b36e647",
 		"nickname": f.Account.NickName, "expires_in": u.ExpiresIn,
 		"expires_at": float64(expiresAt),
@@ -192,7 +264,7 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 			pairs[kv[0]] = kv[1]
 		}
 	}
-	for k, v := range map[string]string{"openid": u.OpenID, "accesstoken": u.AccessToken,
+	for k, v := range map[string]string{"openid": openID, "accesstoken": u.AccessToken,
 		"refreshtoken": u.RefreshToken, "logintype": u.LoginType, "scope": strings.Trim(u.Scope, "\"")} {
 		pairs[k] = v
 	}
@@ -204,16 +276,10 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 	}
 	creds["cookie"] = strings.Join(chunks, "; ")
 	creds["wxapp_openid"] = ""
-	// `login_buffer` is the one-shot ticket ManualAuth already redeemed. New
-	// sidecars keep a second, untouched ticket in `launch_buffer`; older files
-	// do not have it, so keep the legacy fallback until the account is renewed.
-	launchBuffer := strings.TrimSpace(f.Account.Session.LaunchBuffer)
-	if launchBuffer == "" {
-		launchBuffer = strings.TrimSpace(f.Account.Session.LoginBuffer)
-	}
 	env := map[string]any{"credentials": creds, "login_buffer": launchBuffer, "launch_buffer": launchBuffer,
-		"account": map[string]any{"id": f.Account.OpenID, "openid": f.Account.OpenID,
-			"nickname": f.Account.NickName, "avatar": f.Account.Avatar, "status": f.Account.State}}
+		"account": map[string]any{"id": identity, "openid": openID, "identity": identity,
+			"provider": f.Account.Provider, "nickname": f.Account.NickName,
+			"avatar": f.Account.Avatar, "status": f.Account.State}}
 	return env, creds, nil
 }
 
@@ -331,19 +397,23 @@ func persistDumpTokensAt(path, expectedOpenID, accessToken, refreshToken string)
 	if !ok {
 		return errors.New("account.json 缺少 session 对象")
 	}
-	ual, ok := session["ual"].(map[string]any)
+	// New sidecars write `session.credentials`; only older files have `ual`.
+	target, ok := session["credentials"].(map[string]any)
+	if !ok || len(target) == 0 {
+		target, ok = session["ual"].(map[string]any)
+	}
 	if !ok {
-		return errors.New("account.json 缺少 ual 对象")
+		return errors.New("account.json 缺少 credentials 对象")
 	}
-	ual["access_token"] = accessToken
+	target["access_token"] = accessToken
 	if refreshToken != "" {
-		ual["refresh_token"] = refreshToken
+		target["refresh_token"] = refreshToken
 	}
-	ual["expires_in"] = 7200
-	if _, ok := ual["expires_at"]; ok {
-		ual["expires_at"] = time.Now().Unix() + 7200
+	target["expires_in"] = 7200
+	if _, ok := target["expires_at"]; ok {
+		target["expires_at"] = time.Now().Unix() + 7200
 	}
-	if cookies, ok := ual["cookies"].([]any); ok {
+	if cookies, ok := target["cookies"].([]any); ok {
 		for _, item := range cookies {
 			pair, ok := item.([]any)
 			if !ok || len(pair) != 2 {
