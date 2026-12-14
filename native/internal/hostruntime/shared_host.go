@@ -51,10 +51,10 @@ type sharedHost struct {
 	firstAppletReady     chan struct{}
 	firstAppletReadyOnce sync.Once
 
-	cleanup      bool
-	cleanupState string
-	cleanupDone  chan struct{}
-	cleanupOnce  sync.Once
+	cleanup       bool
+	cleanupState  string
+	cleanupDone   chan struct{}
+	cleanupOnce   sync.Once
 	screenshotSem chan struct{}
 
 	started        bool
@@ -262,6 +262,10 @@ func (m *Manager) resolveAccountKey(ctx context.Context) string {
 
 func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds int, hidden bool) (any, error) {
 	accountKey := m.resolveAccountKey(ctx)
+	profileScope := ""
+	if m.ProfileScope != nil {
+		profileScope = strings.TrimSpace(m.ProfileScope(ctx))
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -291,7 +295,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 
 	isFirst := h == nil
 	if isFirst {
-		slot, profileDir, release, err := m.allocateSlotLocked(ctx)
+		slot, profileDir, release, err := m.allocateSlotForScopeLocked(ctx, profileScope)
 		if err != nil {
 			return nil, err
 		}

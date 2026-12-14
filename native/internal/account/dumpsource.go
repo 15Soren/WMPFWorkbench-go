@@ -2,6 +2,8 @@ package account
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -318,6 +320,52 @@ func canonicalProvider(raw string) string {
 func dumpMode(cfg *config.Store) bool {
 	v, err := cfg.Read()
 	return err == nil && config.String(v, "login_mode") == "dump"
+}
+
+// ProfileScope returns a stable runtime-profile suffix for the selected dump
+// account when its channel cannot share the default App Store profile. The
+// WMPF runtime keeps the logged-in account in its profile; a forced
+// ThirdAppLogin with a different account against a profile already logged in
+// as another account is rejected with -10. App Store accounts return "" so they
+// keep using the legacy default profile directory unchanged.
+func (c *Client) ProfileScope(ctx context.Context) string {
+	if c == nil || c.Config == nil || !dumpMode(c.Config) {
+		return ""
+	}
+	env, creds, err := readDumpAccount(c.Config)
+	if err != nil {
+		return ""
+	}
+	provider := strings.ToLower(strings.TrimSpace(text(creds["provider"])))
+	if provider == "" || provider == "appstore" {
+		return ""
+	}
+	identity := strings.TrimSpace(text(creds["identity"]))
+	if identity == "" {
+		if acc, _ := env["account"].(map[string]any); acc != nil {
+			identity = strings.TrimSpace(text(acc["identity"]))
+			if identity == "" {
+				identity = strings.TrimSpace(text(acc["id"]))
+			}
+		}
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(text(creds["openid"]))
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(text(creds["account_id"]))
+	}
+	if identity == "" {
+		return ""
+	}
+	scopeProvider := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '-'
+	}, provider)
+	sum := sha256.Sum256([]byte(provider + "\x00" + identity))
+	return scopeProvider + "-" + hex.EncodeToString(sum[:8])
 }
 
 // dumpRequest handles the legacy Request() paths from the sidecar's account

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"wmpfworkbench/internal/config"
 )
@@ -293,5 +294,34 @@ func TestDumpAccountKeepsPCManagerNativeCredentials(t *testing.T) {
 	}
 	if creds["account_id"] != "42" || creds["loginkey"] != "KEY" || creds["client_guid"] != "abcdef0123456789abcdef0123456789" {
 		t.Fatalf("pcmgr native credentials missing: %v", creds)
+	}
+}
+
+func TestProfileScopeIsolatesNonAppStoreChannels(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	cfg := config.New(filepath.Join(t.TempDir(), "config.json"))
+	_, _ = cfg.Update(context.Background(), map[string]any{"login_mode": "dump"})
+	client := New(cfg)
+
+	write := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(home, "account.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"schema":2,"account":{"provider":"appstore","identity":"appstore:owA","openid":"owA","session":{"launch_buffer":"BUF","credentials":{"open_id":"owA"}}}}`)
+	if scope := client.ProfileScope(context.Background()); scope != "" {
+		t.Fatalf("appstore scope = %q, want empty", scope)
+	}
+	write(`{"schema":2,"account":{"provider":"pcmgr","identity":"pcmgr:42","openid":"owPM","session":{"launch_buffer":"BUF","credentials":{"open_id":"owPM","extra":{"account_id":"42"}}}}}`)
+	pmScope := client.ProfileScope(context.Background())
+	if pmScope == "" || !strings.HasPrefix(pmScope, "pcmgr-") {
+		t.Fatalf("pcmgr scope = %q", pmScope)
+	}
+	write(`{"schema":2,"account":{"provider":"game_assist","identity":"gameassist:owGA","openid":"owGA","session":{"launch_buffer":"BUF","credentials":{"open_id":"owGA"}}}}`)
+	gaScope := client.ProfileScope(context.Background())
+	if gaScope == "" || !strings.HasPrefix(gaScope, "gameassist-") || gaScope == pmScope {
+		t.Fatalf("gameassist scope = %q (pcmgr=%q)", gaScope, pmScope)
 	}
 }

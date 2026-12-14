@@ -274,6 +274,28 @@ func TestSharedHostConcurrentLaunchReusesSingleHostAndRoutesByAppID(t *testing.T
 	}
 }
 
+func TestSharedHostUsesIsolatedProfileScope(t *testing.T) {
+	m, _, _, _ := newMockSharedHostManager(t)
+	m.ProfileScope = func(context.Context) string { return "pcmgr-abc123" }
+	raw, err := m.Launch(context.Background(), "wx1111111111111111", "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := raw.(map[string]any)["session_id"].(string)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := m.WaitReady(waitCtx, sid); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	cancel()
+	m.mu.Lock()
+	h := m.hosts["default"]
+	m.mu.Unlock()
+	if h == nil || h.profileDir != filepath.Join(m.Paths.Data, "runtime-profile-pcmgr-abc123") {
+		t.Fatalf("shared host profileDir=%v", h)
+	}
+}
+
 func TestSharedHostTwoHopRoutingAndJumpSerialization(t *testing.T) {
 	m, _, _, _ := newMockSharedHostManager(t)
 

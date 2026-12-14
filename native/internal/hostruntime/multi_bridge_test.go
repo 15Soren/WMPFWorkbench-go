@@ -74,6 +74,38 @@ func TestAllocateMultipleSessionPortsAndSlots(t *testing.T) {
 	}
 }
 
+func TestAllocateSlotForProfileScopeUsesDedicatedProfile(t *testing.T) {
+	root := t.TempDir()
+	p, _ := app.Resolve(root)
+	if err := os.MkdirAll(p.Data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := New(p, config.New(filepath.Join(root, "config.json")), nil)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	slot, dir, rel, err := m.allocateSlotForScopeLocked(context.Background(), "pcmgr-abc123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel()
+	want := filepath.Join(p.Data, "runtime-profile-pcmgr-abc123")
+	if slot != 0 || dir != want {
+		t.Fatalf("scope allocation got slot=%d dir=%s, want slot 0 dir %s", slot, dir, want)
+	}
+	m.rows["s0"] = &session{id: "s0", state: "running", profileSlot: slot, profileDir: dir}
+	if _, _, _, err := m.allocateSlotForScopeLocked(context.Background(), "pcmgr-abc123"); err == nil {
+		t.Fatal("expected same-scope allocation to be rejected while lock is held")
+	}
+	slot2, dir2, rel2, err := m.allocateSlotForScopeLocked(context.Background(), "gameassist-def456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel2()
+	if slot2 != 1 || dir2 != filepath.Join(p.Data, "runtime-profile-gameassist-def456") || dir2 == dir {
+		t.Fatalf("second scope got slot=%d dir=%s", slot2, dir2)
+	}
+}
+
 func TestAllocateKeepsReservingPortsWhileErrorSessionTeardownRuns(t *testing.T) {
 	root := t.TempDir()
 	p, _ := app.Resolve(root)

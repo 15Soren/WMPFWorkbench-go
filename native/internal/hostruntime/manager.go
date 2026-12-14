@@ -50,6 +50,9 @@ type Manager struct {
 	MintFresh                               MintFunc
 	MintLaunch                              MintFunc
 	MintLoginBuffer                         MintLoginBufferFunc
+	// ProfileScope identifies the selected account channel when it must use an
+	// isolated runtime-profile directory instead of the default App Store one.
+	ProfileScope func(context.Context) string
 	// Logf, when set, receives lifecycle failures (including early mint
 	// failures that never reach the observer's events.jsonl). Nil-safe.
 	Logf func(string, ...any)
@@ -110,10 +113,10 @@ type session struct {
 	hostConnected                                  bool
 	lastLoginCode                                  int
 	preloadSlot                                    string
-	inputsDir         string
-	manualMintStarted bool
-	mintWG            sync.WaitGroup
-	disconnectGen     uint64
+	inputsDir                                      string
+	manualMintStarted                              bool
+	mintWG                                         sync.WaitGroup
+	disconnectGen                                  uint64
 	resetCount, recentResetCount                   int
 	resetTimes                                     []time.Time
 	workerPID, hostPID, initialHostPID             int
@@ -151,6 +154,9 @@ func New(p app.Paths, cfg *config.Store, a *account.Client) *Manager {
 	m.MintLaunch = launcher.MintLaunch
 	m.MintLoginBuffer = launcher.MintLoginBuffer
 	m.validate = func(ctx context.Context) error { return ValidateRuntime(ctx, p.Runtime) }
+	if a != nil {
+		m.ProfileScope = a.ProfileScope
+	}
 	return m
 }
 func terminal(s *session) bool { return s.state == "closed" || s.state == "error" }
@@ -336,6 +342,10 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 	if m.SharedHostEnabled && !m.fixture {
 		return m.launchShared(ctx, id, entry, seconds, hidden)
 	}
+	profileScope := ""
+	if m.ProfileScope != nil {
+		profileScope = strings.TrimSpace(m.ProfileScope(ctx))
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closing {
@@ -344,7 +354,7 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 	if err = os.MkdirAll(m.Paths.Data, 0700); err != nil {
 		return nil, err
 	}
-	slot, profileDir, release, err := m.allocateSlotLocked(ctx)
+	slot, profileDir, release, err := m.allocateSlotForScopeLocked(ctx, profileScope)
 	if err != nil {
 		return nil, err
 	}
@@ -392,6 +402,11 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 const maxConcurrentSessions = 16
 
 func (m *Manager) allocateSlotLocked(ctx context.Context) (int, string, func(), error) {
+	return m.allocateSlotForScopeLocked(ctx, "")
+}
+
+func (m *Manager) allocateSlotForScopeLocked(ctx context.Context, profileScope string) (int, string, func(), error) {
+	profileScope = strings.TrimSpace(profileScope)
 	used := map[int]bool{}
 	for _, r := range m.rows {
 		if holdsResources(r) {
@@ -409,7 +424,10 @@ func (m *Manager) allocateSlotLocked(ctx context.Context) (int, string, func(), 
 		}
 		lockName := "native-runtime.lock"
 		profileDir := m.Paths.Profile
-		if slot > 0 {
+		if profileScope != "" {
+			lockName = "native-runtime-" + profileScope + ".lock"
+			profileDir = filepath.Join(m.Paths.Data, "runtime-profile-"+profileScope)
+		} else if slot > 0 {
 			lockName = fmt.Sprintf("native-runtime-slot-%d.lock", slot)
 			profileDir = filepath.Join(m.Paths.Data, fmt.Sprintf("runtime-profile-slot-%d", slot))
 		}
@@ -417,6 +435,9 @@ func (m *Manager) allocateSlotLocked(ctx context.Context) (int, string, func(), 
 		release, err := config.AcquireLock(lockCtx, filepath.Join(m.Paths.Data, lockName))
 		cancel()
 		if err != nil {
+			if profileScope != "" {
+				return 0, "", nil, errors.New("该账号的运行时配置正被其他进程占用，请稍后重试")
+			}
 			continue
 		}
 		return slot, profileDir, release, nil
