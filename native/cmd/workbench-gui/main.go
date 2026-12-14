@@ -578,7 +578,9 @@ func (b *Backend) Avatar(ref string) (string, error) {
 	}
 	match := func(accounts []dumpclient.AccountView) string {
 		for _, account := range accounts {
-			if account.OpenID == ref {
+			// The UI passes the channel identity (`pcmgr:<id>`); older configs
+			// and sidecars still use the bare openid.
+			if account.OpenID == ref || account.Ref() == ref {
 				return account.Avatar
 			}
 		}
@@ -591,7 +593,7 @@ func (b *Backend) Avatar(ref string) (string, error) {
 	if src := match(st.Accounts); src != "" {
 		return src, nil
 	}
-	if st.Account != nil && st.Account.OpenID == ref {
+	if st.Account != nil && (st.Account.OpenID == ref || st.Account.Ref() == ref) {
 		return st.Account.Avatar, nil
 	}
 	// Status may only carry the current account; fall back to the full list so

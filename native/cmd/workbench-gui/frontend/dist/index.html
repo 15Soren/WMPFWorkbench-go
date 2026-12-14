@@ -234,6 +234,10 @@ progress::-webkit-progress-value{background:var(--accent)}
             <div class="center" style="margin-top:8px"><div class="muted" id="qrStatus">尚未生成二维码</div></div>
             <div class="center countdown" id="qrCountdown">--:--</div>
             <progress id="qrProgress" value="0" max="100"></progress>
+            <div class="row" id="channelRow" style="margin:8px 0 6px">
+              <label class="muted small" for="channelSelect" style="flex:none">登录渠道</label>
+              <select id="channelSelect" style="flex:1"></select>
+            </div>
             <button class="primary" id="qrCreate" style="width:100%">生成登录二维码</button>
             <button id="qrRetry" style="width:100%;margin-top:6px;display:none">重试保存已授权账号</button>
             <p class="muted small" style="margin:8px 0 0">二维码失效后请刷新。</p>
@@ -611,8 +615,11 @@ function renderAccounts(login) {
   select.innerHTML = '';
   state.accounts.forEach(account => {
     const option = document.createElement('option');
-    option.value = account.openid || account.id;
-    option.textContent = (account.nickname || '未命名') + ' · ' + String(account.openid || account.id).slice(0, 8) + '…';
+    // The same WeChat account may exist on several channels, so the row key is
+    // the sidecar's channel identity, not the openid.
+    option.value = account.id || account.openid || '';
+    const channel = account.provider_name ? ' · ' + account.provider_name : '';
+    option.textContent = (account.nickname || '未命名') + channel + ' · ' + String(account.openid || account.id || '').slice(0, 8) + '…';
     option.selected = option.value === selected;
     select.appendChild(option);
   });
@@ -622,7 +629,10 @@ function renderAccounts(login) {
     option.value = '';
     select.appendChild(option);
   }
-  const current = state.accounts.find(a => (a.openid || a.id) === selected) || state.accounts[0];
+  const current = state.accounts.find(a => (a.id || a.openid) === selected) ||
+    state.accounts.find(a => a.openid === selected) || state.accounts[0];
+  // A config written before channels stores the bare openid; keep it selected.
+  if (current && select.value !== (current.id || current.openid)) select.value = current.id || current.openid;
   const diagnostic = login.diagnostic || null;
   const diagBox = $('loginDiagnostic');
   if (diagnostic && diagnostic.code && diagnostic.code !== 'ok') {
@@ -638,9 +648,11 @@ function renderAccounts(login) {
     ? '选择用于搜索和启动的账号。'
     : (diagnostic && diagnostic.message ? diagnostic.message : (login.error ? '账号列表获取失败：' + login.error : '尚无账号，先从左侧扫码登录。'));
   $('accountDetail').textContent = current
-    ? '当前账号：' + (current.nickname || '未命名') + ' · ' + String(current.openid || '').slice(0, 6) + '…'
+    ? '当前账号：' + (current.nickname || '未命名') +
+      (current.provider_name ? ' · ' + current.provider_name : '') +
+      ' · ' + String(current.openid || '').slice(0, 6) + '…'
     : '当前账号：未选择';
-  const avatarRef = current ? (current.openid || current.id) : '';
+  const avatarRef = current ? (current.id || current.openid) : '';
   if (avatarRef !== state.avatarRef) {
     state.avatarRef = avatarRef;
     const box = $('avatar');
@@ -670,13 +682,14 @@ function renderAccounts(login) {
       // prefix instead so the row is identifiable rather than looking empty.
       let label = account.nickname || account.alias || '';
       if (!label || label === '无') label = '账号 ' + String(account.openid || account.id || '').slice(0, 8);
-      const openid = account.openid || account.id || '';
+      const ref = account.id || account.openid || '';
+      const channel = account.provider_name ? ' · ' + esc(account.provider_name) : '';
       const badge = account.current ? ' · 当前' : '';
-      tr.innerHTML = `<td>${esc(label)}${badge}</td><td>${esc(account.status || 'unknown')}</td><td>${checked}</td>` +
+      tr.innerHTML = `<td>${esc(label)}${channel}${badge}</td><td>${esc(account.status || 'unknown')}</td><td>${checked}</td>` +
         `<td><button data-act="delete" style="padding:2px 8px">删除</button></td>`;
       tr.querySelector('[data-act="delete"]').addEventListener('click', async () => {
         try {
-          const result = await api.DeleteAccount(openid);
+          const result = await api.DeleteAccount(ref);
           if (result && result.ok === false) throw new Error(result.reason || result.error || '后端返回失败');
           logAppend('已删除账号：' + label); status('已删除账号', 'ok');
         }
@@ -908,6 +921,7 @@ async function bootstrap() {
     status('初始化失败：' + error);
   }
   refresh();
+  loadChannels();
   setInterval(() => refresh(true), 5000);
   setInterval(tickQR, 1000);
   status('界面已就绪');
@@ -926,6 +940,45 @@ function tickQR() {
   }
 }
 
+const CHANNEL_KEY = 'qrChannel';
+
+// The channel picker is built from the sidecar's own table, so a channel the
+// sidecar does not implement never appears. A single-channel sidecar keeps the
+// picker hidden and the old one-click flow.
+async function loadChannels() {
+  const select = $('channelSelect');
+  const row = $('channelRow');
+  try {
+    const result = await api.LoginChannels();
+    const channels = ((result && result.channels) || []).filter(c => c.available !== false);
+    if (result && result.error) logAppend('读取登录渠道失败，使用默认渠道：' + result.error);
+    if (!channels.length) { row.style.display = 'none'; return; }
+    select.innerHTML = '';
+    channels.forEach(channel => {
+      const option = document.createElement('option');
+      option.value = channel.id;
+      option.textContent = channel.name || channel.id;
+      select.appendChild(option);
+    });
+    const saved = localStorage.getItem(CHANNEL_KEY);
+    if (saved && channels.some(c => c.id === saved)) select.value = saved;
+    else {
+      const fallback = channels.find(c => c.default) || channels[0];
+      select.value = fallback.id;
+    }
+    row.style.display = channels.length > 1 ? '' : 'none';
+    select.addEventListener('change', () => localStorage.setItem(CHANNEL_KEY, select.value));
+  } catch (error) {
+    row.style.display = 'none';
+    logAppend('读取登录渠道失败，使用默认渠道：' + error);
+  }
+}
+
+function selectedChannel() {
+  const select = $('channelSelect');
+  return select && select.value ? select.value : '';
+}
+
 async function createQR() {
   if (!api || $('qrCreate').disabled) return;
   const gen = ++state.qrGen;
@@ -938,8 +991,10 @@ async function createQR() {
   state.qr = null;
   state.qrState = 'idle';
   status('正在刷新二维码…');
+  const channel = selectedChannel();
+  if ($('channelSelect')) $('channelSelect').disabled = true;
   try {
-    const value = await api.QRCreate();
+    const value = await api.QRCreate(channel);
     if (gen !== state.qrGen) return;
     state.qr = value; state.qrState = 'pending';
     const rawSrc = String(value.image_base64 || '').trim();
@@ -955,7 +1010,7 @@ async function createQR() {
       box.textContent = '二维码图片格式无效';
     }
     $('qrStatus').textContent = QR_STATUS.pending;
-    logAppend('新二维码已生成，等待微信扫描');
+    logAppend('新二维码已生成（' + (value.channel_name || channel || '应用宝') + '），等待微信扫描');
     status('等待微信扫描');
     pollQR(gen, value.session_id);
   } catch (error) {
@@ -967,6 +1022,7 @@ async function createQR() {
   } finally {
     $('qrCreate').textContent = '刷新二维码';
     $('qrCreate').disabled = false;
+    if ($('channelSelect')) $('channelSelect').disabled = false;
   }
 }
 
