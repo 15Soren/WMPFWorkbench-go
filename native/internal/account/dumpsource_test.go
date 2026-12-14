@@ -228,3 +228,29 @@ func TestPersistDumpTokensWritesChannelCredentials(t *testing.T) {
 		t.Fatal("a legacy ual object must not be invented")
 	}
 }
+
+func TestDumpAccountReadsBarePerAccountFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	dir := filepath.Join(home, "accounts")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Per-account files are the bare record, unlike the wrapped account.json.
+	bare := `{"provider":"qbbrowser","identity":"qbbrowser:owQB","nick_name":"微信用户","state":"online","openid":"owQB","session":{"launch_buffer":"QBUF","credentials":{"access_token":"QBAT","open_id":"owQB"}}}`
+	path := filepath.Join(dir, "qbbrowser-qbbrowser_owQB.json")
+	if err := os.WriteFile(path, []byte(bare), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env, creds, err := readDumpAccountFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["launch_buffer"] != "QBUF" || creds["accesstoken"] != "QBAT" {
+		t.Fatalf("bare file not read: env=%v creds=%v", env, creds)
+	}
+	cfg := config.New(filepath.Join(t.TempDir(), "config.json"))
+	if _, _, err := readDumpAccountFor(cfg, "qbbrowser:owQB"); err != nil {
+		t.Fatalf("lookup by identity failed: %v", err)
+	}
+}

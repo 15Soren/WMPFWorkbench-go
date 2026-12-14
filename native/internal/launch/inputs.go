@@ -602,6 +602,24 @@ func (c *Client) MintLaunch(ctx context.Context, id, entry, dest string) (map[st
 	return c.mint(ctx, id, entry, dest, false, false)
 }
 
+// requireLaunchableProvider rejects accounts whose login ticket belongs to
+// another host appid than the App Store WMPF host this workbench runs. PC
+// Manager and QQ Browser tickets are minted for their own hosts, the host
+// rejects them, and the follow-up manual login ticket can only be minted with an
+// App Store token those channels do not have.
+func requireLaunchableProvider(session account.Session) error {
+	switch strings.TrimSpace(session.Pairs["provider"]) {
+	case "", "appstore", "gameassist":
+		return nil
+	case "pcmgr":
+		return errors.New("电脑管家账号的票据属于电脑管家宿主，工作台无法用它启动小程序；请切换到应用宝账号再启动")
+	case "qbbrowser":
+		return errors.New("QQ 浏览器账号的票据属于 QQ 浏览器宿主，工作台无法用它启动小程序；请切换到应用宝账号再启动")
+	default:
+		return fmt.Errorf("渠道 %s 的账号不能用于启动小程序；请切换到应用宝账号再启动", session.Pairs["provider"])
+	}
+}
+
 func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, includeTicket bool) (map[string]any, error) {
 	if !app.AppID.MatchString(id) || len(entry) > 4096 {
 		return nil, errors.New("appid 或启动路径不合法")
@@ -611,6 +629,9 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	}
 	session, err := c.Session(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireLaunchableProvider(session); err != nil {
 		return nil, err
 	}
 	var info map[string]any
@@ -750,6 +771,9 @@ func (c *Client) MintLoginBuffer(ctx context.Context, dest string, fresh bool) e
 	}
 	session, err := c.Session(ctx)
 	if err != nil {
+		return err
+	}
+	if err := requireLaunchableProvider(session); err != nil {
 		return err
 	}
 	ticket := session.LoginBuffer

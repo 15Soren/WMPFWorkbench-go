@@ -212,7 +212,17 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 		return nil, nil, errors.New("授权账号文件不存在，请先扫码登录")
 	}
 	var f dumpAccountFile
-	if err := json.Unmarshal(raw, &f); err != nil {
+	// `account.json` wraps the record in {"schema","account"}; the per-account
+	// files under accounts/ are the bare record. Accept both shapes.
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return nil, nil, errors.New("授权账号文件损坏")
+	}
+	if inner, ok := probe["account"]; ok {
+		if err := json.Unmarshal(inner, &f.Account); err != nil {
+			return nil, nil, errors.New("授权账号文件损坏")
+		}
+	} else if err := json.Unmarshal(raw, &f.Account); err != nil {
 		return nil, nil, errors.New("授权账号文件损坏")
 	}
 	u := f.credentials()
@@ -257,6 +267,7 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 		"nickname": f.Account.NickName, "expires_in": u.ExpiresIn,
 		"expires_at": float64(expiresAt),
 		"device_key": deviceKey,
+		"provider":   f.Account.Provider, "identity": identity,
 	}
 	pairs := map[string]string{}
 	for _, kv := range u.Cookies {
@@ -326,7 +337,7 @@ func (c *Client) dumpSessionFor(ctx context.Context, accountID string) (Session,
 			pairs[k], _ = url.PathUnescape(v)
 		}
 	}
-	for _, k := range []string{"openid", "accesstoken", "refreshtoken", "guid", "scope", "logintype", "device_key"} {
+	for _, k := range []string{"openid", "accesstoken", "refreshtoken", "guid", "scope", "logintype", "device_key", "provider", "identity"} {
 		if v, ok := creds[k]; ok {
 			pairs[k] = text(v)
 		}
