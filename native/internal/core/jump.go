@@ -3,7 +3,6 @@ package core
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -60,38 +59,8 @@ func jsString(s string) string {
 	return string(raw)
 }
 
-// buildJumpTriggerScript fires one navigateToMiniProgram from the appContext
-// iframe. The native hook (tools/native_appid_hook.js) rewrites the destination
-// AppID inside the native JSAPI implementation, so no button, coordinate or
-// confirmation-dialog interaction is involved.
 func buildJumpTriggerScript(target string) string {
-	return fmt.Sprintf(`(() => {
-  const target = %s;
-  const frame = document.querySelector('iframe[name=appContext]');
-  if (!frame || !frame.contentWindow) return {ok:false, stage:'trigger', error:'appContext iframe missing'};
-  const w = frame.contentWindow;
-  const api = w.wx || w.WeixinJSBridge;
-  if (!api || typeof api.navigateToMiniProgram !== 'function') {
-    return {ok:false, stage:'trigger', error:'navigateToMiniProgram unavailable'};
-  }
-  w.__wmpfJumpEvidence = {target: target, state: 'invoked'};
-  try {
-    api.navigateToMiniProgram({
-      appId: target,
-      envVersion: 'release',
-      success(r) { w.__wmpfJumpEvidence = {target: target, state: 'success', errMsg: (r && r.errMsg) || 'ok'}; },
-      fail(r) { w.__wmpfJumpEvidence = {target: target, state: 'fail', errMsg: (r && r.errMsg) || 'fail'}; },
-      complete(r) { if (w.__wmpfJumpEvidence) w.__wmpfJumpEvidence.complete = (r && r.errMsg) || 'complete'; }
-    });
-  } catch (e) {
-    return {ok:false, stage:'trigger', error: String(e)};
-  }
-  return {ok:true, stage:'trigger', target: target};
-})()`, jsString(target))
-}
-
-func buildJumpEvidenceScript() string {
-	return `(() => { const f=document.querySelector('iframe[name=appContext]'); const w=f && f.contentWindow; return w ? (w.__wmpfJumpEvidence || null) : null; })()`
+	return strings.ReplaceAll(twoHopTriggerExpr, "__WMPF_TARGET__", jsString(target))
 }
 
 func nativeJumpFlagPaths() (targetFlag, armFlag string) {
@@ -131,6 +100,16 @@ func clearNativeJumpHookForSession(sid string) {
 	dir := os.TempDir()
 	_ = os.Remove(filepath.Join(dir, "wmpf-jump-target-"+sid+".txt"))
 	_ = os.Remove(filepath.Join(dir, "wmpf-jump-hook-arm-"+sid+".flag"))
+}
+
+// clearNativeJumpHook disarms the process-wide AppID rewrite. It must run as
+// soon as a two-hop launch or jump is finished: the hook rewrites EVERY
+// navigateToMiniProgram in the browser process to the armed target, so keeping
+// it armed turns any later in-app jump into a self-jump.
+func clearNativeJumpHook() {
+	targetFlag, armFlag := nativeJumpFlagPaths()
+	_ = os.Remove(targetFlag)
+	_ = os.Remove(armFlag)
 }
 
 func jumpTimeout(args jumpArgs) time.Duration {

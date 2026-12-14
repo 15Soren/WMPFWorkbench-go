@@ -27,10 +27,10 @@ import (
 	"wmpfworkbench/internal/hostruntime"
 	"wmpfworkbench/internal/launch"
 	"wmpfworkbench/internal/loginsvc"
-	"wmpfworkbench/internal/netlog"
 	"wmpfworkbench/internal/netdb"
-	"wmpfworkbench/internal/wechat"
+	"wmpfworkbench/internal/netlog"
 	"wmpfworkbench/internal/source"
+	"wmpfworkbench/internal/wechat"
 	"wmpfworkbench/internal/wxapkg"
 )
 
@@ -302,46 +302,134 @@ func (s *Service) sessionWebsocket(id string) string {
 	return ""
 }
 
+const (
+	// twoHopJumpWindow bounds how long the JSAPI callback is awaited. The
+	// trigger itself returns immediately; only the callback outcome is polled.
+	twoHopJumpWindow = 12 * time.Second
+	// twoHopJumpPollEvery is the gap between two callback polls.
+	twoHopJumpPollEvery = 400 * time.Millisecond
+	// twoHopJumpPollTimeout bounds a single poll so a frozen applet (in-page
+	// timers stop when the applet goes to background) cannot hang the launch
+	// until the devtools channel dies.
+	twoHopJumpPollTimeout = 3 * time.Second
+	// twoHopJumpMaxPollErrors is how many consecutive failed polls are treated
+	// as a dead channel instead of a transient hiccup.
+	twoHopJumpMaxPollErrors = 3
+)
+
 func (s *Service) directJump(ctx context.Context, target string) error {
 	return s.directJumpOn(ctx, s.current(), target)
 }
 
 func (s *Service) directJumpOn(ctx context.Context, conn *cdp.Session, target string) error {
+	return s.directJumpOnDiag(ctx, conn, target, nil)
+}
+
+// directJumpOnDiag triggers navigateToMiniProgram once and waits for the JSAPI
+// callback with a Go-side deadline. The previous implementation awaited an
+// in-page promise whose only fallback was an 8s setTimeout; when the bridge
+// applet is hidden and goes to background after the call, those timers stop and
+// the evaluate never returned, so the failure surfaced only when the host tore
+// the channel down. Every outcome (callback, explicit failure, no callback,
+// dead channel) is now distinguished and recorded in diag.
+func (s *Service) directJumpOnDiag(ctx context.Context, conn *cdp.Session, target string, diag *twoHopDiag) error {
 	if conn == nil {
+		diag.note("jump.no_conn", nil)
 		return errors.New("CDP 未连接，无法直接跳转")
 	}
-	expr := fmt.Sprintf(`(() => new Promise(resolve => {
-  const frames = [window, ...Array.from(document.querySelectorAll('iframe')).map(f => f.contentWindow).filter(Boolean)];
-  for (const w of frames) {
-    const b = w.WeixinJSBridge || (w.wx && typeof w.wx.invoke === 'function' ? w.wx : null);
-    if (!b || typeof b.invoke !== 'function') continue;
-    let settled = false;
-    const finish = ok => { if (!settled) { settled = true; resolve({ok: !!ok}); } };
-    try {
-      b.invoke('navigateToMiniProgram', {appId:%q, envVersion:'release'},
-        res => finish(!res || !res.errMsg || res.errMsg.indexOf(':ok') !== -1),
-        () => finish(false));
-      setTimeout(() => finish(false), 8000);
-    } catch (e) { finish(false); }
-    return;
-  }
-  resolve({ok:false});
-}))()`, target)
-	raw, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": expr, "returnByValue": true, "awaitPromise": true}, "")
+	trigger := strings.ReplaceAll(twoHopTriggerExpr, "__WMPF_TARGET__", jsString(target))
+	raw, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": trigger, "returnByValue": true, "awaitPromise": false}, "")
 	if err != nil {
-		return err
+		diag.note("jump.trigger_error", map[string]any{"error": err.Error()})
+		return fmt.Errorf("直接 navigateToMiniProgram 触发失败：%w", err)
 	}
-	var response struct {
+	value, ok := cdpEvalValue(raw)
+	if !ok {
+		diag.note("jump.trigger_bad_payload", map[string]any{"raw": twoHopTruncate(string(raw), 400)})
+		return errors.New("直接 navigateToMiniProgram 触发失败：响应无法解析")
+	}
+	diag.note("jump.trigger", value)
+	if triggered, _ := value["ok"].(bool); !triggered {
+		detail, _ := value["error"].(string)
+		if detail == "" {
+			detail = "未找到可用的 WeixinJSBridge/wx.invoke"
+		}
+		return fmt.Errorf("直接 navigateToMiniProgram 触发失败：%s", detail)
+	}
+	deadline := time.Now().Add(twoHopJumpWindow)
+	polls, consecutiveErrors := 0, 0
+	var lastState map[string]any
+	for {
+		if err := ctx.Err(); err != nil {
+			diag.note("jump.ctx_done", map[string]any{"error": err.Error(), "polls": polls})
+			return fmt.Errorf("直接 navigateToMiniProgram 等待回调被取消：%w", err)
+		}
+		pollCtx, cancel := context.WithTimeout(ctx, twoHopJumpPollTimeout)
+		raw, pollErr := conn.Send(pollCtx, "Runtime.evaluate", map[string]any{"expression": twoHopPollExpr, "returnByValue": true, "awaitPromise": false}, "")
+		cancel()
+		polls++
+		if pollErr != nil {
+			consecutiveErrors++
+			diag.note("jump.poll_error", map[string]any{"error": pollErr.Error(), "consecutive": consecutiveErrors, "polls": polls})
+			// A closed channel never recovers; a slow evaluate might.
+			if strings.Contains(pollErr.Error(), "closed") {
+				return fmt.Errorf("直接 navigateToMiniProgram 回调探测失败（CDP 通道已关闭）：%w", pollErr)
+			}
+			if consecutiveErrors >= twoHopJumpMaxPollErrors {
+				return fmt.Errorf("直接 navigateToMiniProgram 回调探测失败（CDP 通道无响应）：%w", pollErr)
+			}
+		} else {
+			consecutiveErrors = 0
+			state, ok := cdpEvalValue(raw)
+			if !ok {
+				diag.note("jump.poll_bad_payload", map[string]any{"raw": twoHopTruncate(string(raw), 400), "polls": polls})
+			} else if state == nil {
+				diag.note("jump.poll_missing_state", map[string]any{"polls": polls})
+			} else {
+				lastState = state
+				diag.note("jump.poll", state)
+				if called, _ := state["callback"].(bool); called {
+					if success, _ := state["ok"].(bool); success {
+						return nil
+					}
+					msg, _ := state["errMsg"].(string)
+					if msg == "" {
+						msg, _ = state["state"].(string)
+					}
+					return fmt.Errorf("直接 navigateToMiniProgram 调用失败：%s", msg)
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			detail := ""
+			if lastState != nil {
+				detail = fmt.Sprintf("（state=%v timerFired=%v exception=%v api=%v）",
+					lastState["state"], lastState["timerFired"], lastState["exception"], lastState["api"])
+			}
+			diag.note("jump.no_callback", map[string]any{"polls": polls, "last_state": lastState})
+			return fmt.Errorf("直接 navigateToMiniProgram 调用失败：12s 内未收到 JSAPI 回调%s", detail)
+		}
+		select {
+		case <-ctx.Done():
+			diag.note("jump.ctx_done", map[string]any{"error": ctx.Err().Error(), "polls": polls})
+			return fmt.Errorf("直接 navigateToMiniProgram 等待回调被取消：%w", ctx.Err())
+		case <-time.After(twoHopJumpPollEvery):
+		}
+	}
+}
+
+// cdpEvalValue decodes the by-value result of a Runtime.evaluate round trip.
+// The second return value is false when the payload is not a JSON object.
+func cdpEvalValue(raw json.RawMessage) (map[string]any, bool) {
+	var envelope struct {
 		Result struct {
-			Value struct {
-				OK bool `json:"ok"`
-			} `json:"value"`
+			Value map[string]any `json:"value"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(raw, &response) != nil || !response.Result.Value.OK {
-		return errors.New("直接 navigateToMiniProgram 调用失败")
+	if json.Unmarshal(raw, &envelope) != nil {
+		return nil, false
 	}
-	return nil
+	return envelope.Result.Value, true
 }
 
 type readyWaiter interface {
@@ -431,23 +519,39 @@ func (s *Service) waitBridgeReady(ctx context.Context, sessionID string) (any, e
 }
 
 func (s *Service) waitTargetActive(ctx context.Context, sessionID, target string) error {
+	return s.waitTargetActiveDiag(ctx, sessionID, target, nil)
+}
+
+// waitTargetActiveDiag waits until the session reports the target as the active
+// applet. The timeout error now states what was actually observed (state, last
+// active appid, whether the session row still existed and which deadline
+// fired) instead of a bare context error, and every terminal outcome is
+// recorded in diag.
+func (s *Service) waitTargetActiveDiag(ctx context.Context, sessionID, target string, diag *twoHopDiag) error {
+	started := time.Now()
 	waitCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		lastActive, lastState, rowSeen := "", "", false
 		for _, row := range s.Sessions() {
 			id, _ := row["session_id"].(string)
 			if id != sessionID {
 				continue
 			}
+			rowSeen = true
 			active, _ := row["active_appid"].(string)
+			lastActive = active
 			if active == target {
+				diag.note("target.active", map[string]any{"elapsed_ms": time.Since(started).Milliseconds()})
 				return nil
 			}
 			state, _ := row["state"].(string)
+			lastState = state
 			if state == "error" || state == "closed" {
 				detail, _ := row["error"].(string)
+				diag.note("target.terminal", map[string]any{"state": state, "active_appid": active, "error": detail, "elapsed_ms": time.Since(started).Milliseconds()})
 				if detail != "" {
 					return fmt.Errorf("二跳目标 %s 激活前会话已终止（state=%s）: %s", target, state, detail)
 				}
@@ -456,7 +560,16 @@ func (s *Service) waitTargetActive(ctx context.Context, sessionID, target string
 		}
 		select {
 		case <-waitCtx.Done():
-			return waitCtx.Err()
+			reason := "等待 60s 超时"
+			if ctx.Err() != nil {
+				reason = "调用上下文已取消：" + ctx.Err().Error()
+			}
+			diag.note("target.timeout", map[string]any{
+				"reason": reason, "state": lastState, "active_appid": lastActive,
+				"row_seen": rowSeen, "elapsed_ms": time.Since(started).Milliseconds(),
+			})
+			return fmt.Errorf("二跳目标 %s 未激活（%s；state=%s active_appid=%s row_seen=%v elapsed=%s）",
+				target, reason, lastState, lastActive, rowSeen, time.Since(started).Round(time.Millisecond))
 		case <-ticker.C:
 		}
 	}
@@ -471,6 +584,12 @@ func (s *Service) closeSessionResources(ctx context.Context, sid string) (any, e
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-unhide-"+sid+".flag"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-window-mode-"+sid+".txt"))
 		_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sid+".txt"))
+		if cid := s.hostControlID(sid); validSessionID(cid) && cid != sid {
+			// Owned hosts watch the marker under their control id, so the
+			// session-id variant alone would leak a stale close request.
+			_ = os.Remove(filepath.Join(os.TempDir(), "wmpf-close-bridge-"+cid+".txt"))
+			clearNativeJumpHookForSession(cid)
+		}
 		clearNativeJumpHookForSession(sid)
 		clearPhoneDialogForSession(sid)
 	}
@@ -642,7 +761,12 @@ func (s *Service) finishTwoHopWindow(ctx context.Context, sid string, hop *twoHo
 	if !closedOnShared {
 		s.closeBridgeSession(sid, hop.LauncherAppID)
 	}
+	// Disarm every scope of the AppID rewrite. The global flag in particular
+	// would otherwise keep pointing at this target and rewrite any later
+	// in-app navigateToMiniProgram into a self-jump.
+	clearNativeJumpHook()
 	clearNativeJumpHookForSession(s.hostControlID(sid))
+	clearNativeJumpHookForSession(sid)
 	hop.TargetActive = true
 	hop.BridgeClosed = true
 	s.markTwoHop(sid, func(h *twoHopSession) {
@@ -675,6 +799,48 @@ func (s *Service) closeBridgeSession(sessionID, launcherAppID string) {
 	}
 	path := filepath.Join(os.TempDir(), "wmpf-close-bridge-"+sessionID+".txt")
 	_ = os.WriteFile(path, []byte(launcherAppID), 0600)
+}
+
+// closeBridgeApplet closes the temporary bridge applet of a FAILED hop. Only
+// the success path used to do this (finishTwoHopWindow), so a failed jump left
+// the hidden bridge running until the host happened to be torn down. Shared
+// hosts get a command file; owned hosts watch the temp marker, which is written
+// under both the session id and the host control id because worker.json points
+// close_appid_file at the host id. The boolean reports whether the shared host
+// accepted the request; when it is false the caller must give the owned host a
+// moment to poll the marker before the session is torn down.
+func (s *Service) closeBridgeApplet(sid, launcherAppID string) bool {
+	if sid == "" || launcherAppID == "" {
+		return false
+	}
+	if sh := s.sharedHost(); sh != nil && sh.IsSharedHostSession(sid) {
+		if handled, err := sh.CloseAppletOnHost(sid, launcherAppID); err == nil && handled {
+			return true
+		}
+	}
+	s.closeBridgeSession(sid, launcherAppID)
+	if cid := s.hostControlID(sid); cid != "" && cid != sid {
+		s.closeBridgeSession(cid, launcherAppID)
+	}
+	return false
+}
+
+// closeBridgeBeforeCleanup issues the bridge close request and waits just long
+// enough for an owned host to poll the marker (its observation loop ticks every
+// 100-500ms). cleanup must not run immediately after writing the marker,
+// because teardown deletes it again.
+func (s *Service) closeBridgeBeforeCleanup(sid, launcherAppID string, diag *twoHopDiag) {
+	if sid == "" || launcherAppID == "" {
+		return
+	}
+	closedOnHost := s.closeBridgeApplet(sid, launcherAppID)
+	diag.note("bridge.close_requested", map[string]any{"closed_on_host": closedOnHost, "launcher": launcherAppID})
+	if closedOnHost {
+		return
+	}
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	<-timer.C
 }
 
 func (s *Service) scanRun(ctx context.Context, args map[string]any) (any, error) {
@@ -1048,7 +1214,7 @@ func integer(args map[string]any, key string) int {
 	return 0
 }
 func boolean(args map[string]any, key string) bool { b, _ := args[key].(bool); return b }
-func (s *Service) current() *cdp.Session { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
+func (s *Service) current() *cdp.Session           { s.mu.Lock(); defer s.mu.Unlock(); return s.session }
 
 // networkStore returns the SQLite-backed network recorder, if it opened.
 func (s *Service) networkStore() *netdb.Store {
@@ -1466,8 +1632,8 @@ func (s *Service) searchMiniPrograms(ctx context.Context, args map[string]any) (
 			// The source does not exist without the sidecar; refuse rather than
 			// silently substituting another backend.
 			return map[string]any{"keyword": keyword, "source": "wechat",
-				"grade": "unavailable",
-				"error": "微信搜索不可用：本机未安装 wx-search.exe，该来源不存在"},
+					"grade": "unavailable",
+					"error": "微信搜索不可用：本机未安装 wx-search.exe，该来源不存在"},
 				nil
 		}
 		out, err := s.Wechat.Search(ctx, keyword, limit, s.activeAppID())
@@ -1869,9 +2035,22 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return result, nil
 		}
 		completeTwoHop := func(sid string) (any, error) {
+			hostID := s.hostControlID(sid)
+			diag := newTwoHopDiag(sid, hostID, target, hop.LauncherAppID)
+			stage := "connect"
 			var jumpErr error
 			ws := s.sessionWebsocket(sid)
-			if _, jumpErr = s.connect(ctx, ws, ""); jumpErr == nil {
+			diag.note("connect.begin", map[string]any{"cdp_websocket": ws})
+			connectResult, connErr := s.connect(ctx, ws, "")
+			if connErr == nil {
+				if m, ok := connectResult.(map[string]any); ok {
+					diag.note("connect.result", m)
+				}
+			} else {
+				diag.note("connect.error", map[string]any{"error": connErr.Error()})
+				jumpErr = connErr
+			}
+			if jumpErr == nil {
 				s.mu.Lock()
 				bridgeConn := s.cdpPool[ws]
 				if bridgeConn == nil {
@@ -1881,24 +2060,55 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				if sh := s.sharedHost(); sh != nil && sh.IsSharedHostSession(sid) {
 					// Ensure target route & hidden policy are written with the bound target_port
 					// right before navigateToMiniProgram fires.
-					_ = sh.SetRoutePort(sid, target, 0)
-					_, _ = sh.SetAppWindowHidden(sid, target, true)
+					routeErr := sh.SetRoutePort(sid, target, 0)
+					hidden, hiddenErr := sh.SetAppWindowHidden(sid, target, true)
+					diag.note("route.policy", map[string]any{
+						"route_error": twoHopErrText(routeErr), "hidden": hidden, "hidden_error": twoHopErrText(hiddenErr),
+					})
 				}
-				jumpErr = s.directJumpOn(ctx, bridgeConn, target)
+				stage = "jump"
+				jumpErr = s.directJumpOnDiag(ctx, bridgeConn, target, diag)
 			}
 			if jumpErr == nil {
-				jumpErr = s.waitTargetActive(ctx, sid, target)
+				stage = "wait_target"
+				jumpErr = s.waitTargetActiveDiag(ctx, sid, target, diag)
 			}
 			if jumpErr == nil {
+				stage = "finish"
 				s.finishTwoHopWindow(ctx, sid, &hop)
+				diag.note("finish.ok", nil)
 			}
 			row := annotateLaunch(s.freshSessionRow(sid), target, hop)
 			if jumpErr != nil {
-				// Never leave a hidden bridge session running after a failed jump.
-				clearNativeJumpHookForSession(s.hostControlID(sid))
+				diag.note("failed", map[string]any{"stage": stage, "error": jumpErr.Error()})
+				diag.note("host_evidence", map[string]any{
+					"path":  hostEventsPath(s.Paths.Data, hostID),
+					"lines": hostJumpEvidence(hostEventsPath(s.Paths.Data, hostID), target, 80),
+				})
+				diag.note("applet_cache", appletCacheState(s.Paths.Data, target))
+				// Never leave a hidden bridge applet running after a failed
+				// jump: ask the host to CloseApplet the launcher appid before
+				// the session is torn down.
+				s.closeBridgeBeforeCleanup(sid, hop.LauncherAppID, diag)
+				clearNativeJumpHook()
+				clearNativeJumpHookForSession(hostID)
+				clearNativeJumpHookForSession(sid)
+				file := ""
+				if s.Paths.Data != "" {
+					file = diag.write(filepath.Join(s.Paths.Data, "desktop", "sessions", sid))
+				}
+				if m, ok := row.(map[string]any); ok {
+					m["ok"] = false
+					m["two_hop_stage"] = stage
+					m["two_hop_failure"] = diag.payload()
+					if file != "" {
+						m["two_hop_failure_file"] = file
+					}
+				}
 				s.cleanupFailedSession(sid)
+				return row, fmt.Errorf("二跳失败（stage=%s）：%w", stage, jumpErr)
 			}
-			return row, jumpErr
+			return row, nil
 		}
 		firstSID := sessionID(result)
 		ready, err := s.waitForReady(ctx, firstSID, twoHop, allowRestart)
@@ -1956,7 +2166,15 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return v, e
 		}
 		// Always close and clean up the failed first session before either
-		// returning the error or starting a clean retry attempt.
+		// returning the error or starting a clean retry attempt. Two-hop also
+		// has to close the bridge applet itself, otherwise it keeps running on
+		// a shared host until the whole host goes away.
+		if twoHop {
+			s.closeBridgeBeforeCleanup(firstSID, hop.LauncherAppID, newTwoHopDiag(firstSID, s.hostControlID(firstSID), target, hop.LauncherAppID))
+			clearNativeJumpHook()
+			clearNativeJumpHookForSession(firstSID)
+			clearNativeJumpHookForSession(s.hostControlID(firstSID))
+		}
 		s.cleanupFailedSession(firstSID)
 		shouldRestart := allowRestart && recoverableReadyFailureWithDetail(reason, err.Error()) && ctx.Err() == nil
 		if !shouldRestart {
@@ -1983,6 +2201,12 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				ready, err = completeTwoHop(secondSID)
 			}
 			return ready, err
+		}
+		if twoHop {
+			s.closeBridgeBeforeCleanup(secondSID, hop.LauncherAppID, newTwoHopDiag(secondSID, s.hostControlID(secondSID), target, hop.LauncherAppID))
+			clearNativeJumpHook()
+			clearNativeJumpHookForSession(secondSID)
+			clearNativeJumpHookForSession(s.hostControlID(secondSID))
 		}
 		s.cleanupFailedSession(secondSID)
 		return withReason(ready, err, true)

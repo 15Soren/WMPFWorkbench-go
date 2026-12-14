@@ -24,14 +24,17 @@ func TestValidateJumpArgsNativeOnly(t *testing.T) {
 	}
 }
 
-func TestBuildJumpTriggerScriptUsesNavigateAPI(t *testing.T) {
+func TestBuildJumpTriggerScriptMatchesTwoHopExpr(t *testing.T) {
 	js := buildJumpTriggerScript("wx1234567890abcdef")
-	for _, want := range []string{"navigateToMiniProgram", "wx1234567890abcdef", "appContext", "__wmpfJumpEvidence"} {
+	for _, want := range []string{"WeixinJSBridge.invoke", "navigateToMiniProgram", "wx1234567890abcdef", "__wmpfTwoHop"} {
 		if !strings.Contains(js, want) {
 			t.Fatalf("trigger script missing %q", want)
 		}
 	}
-	if strings.Contains(js, "source_handler") || strings.Contains(js, "button_selector") {
-		t.Fatal("trigger script still depends on DOM button/coordinate parameters")
+	if strings.Contains(js, "wx.navigateToMiniProgram(") {
+		t.Fatal("trigger script must not call the TAP-gated wx.navigateToMiniProgram wrapper")
+	}
+	if strings.Contains(js, "appContext") || strings.Contains(js, "source_handler") || strings.Contains(js, "button_selector") {
+		t.Fatal("trigger script still depends on appContext/DOM button parameters")
 	}
 }
