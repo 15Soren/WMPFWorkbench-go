@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -65,11 +66,45 @@ func TestToolsTogglePersists(t *testing.T) {
 
 func TestHiddenGUIProvidersExcludeQQBrowser(t *testing.T) {
 	if !guiProviderHidden("qqbrowser") || !guiProviderHidden(" QQBrowser ") {
-		t.Fatal("qbbrowser must be hidden in the GUI")
+		t.Fatal("qbbrowser accounts must be hidden in the GUI")
 	}
 	for _, visible := range []string{"", "appstore", "pcmgr", "gameassist"} {
 		if guiProviderHidden(visible) {
-			t.Fatalf("provider %q must stay visible in the GUI", visible)
+			t.Fatalf("provider %q accounts must stay visible in the GUI", visible)
+		}
+	}
+}
+
+func TestHiddenGUILoginChannelsExcludeAppstoreAndQQBrowser(t *testing.T) {
+	hiddenCases := []struct {
+		id   string
+		name string
+	}{
+		{id: "appstore"},
+		{id: " APPSTORE "},
+		{name: "应用宝"},
+		{id: "yyb"},
+		{id: "qqbrowser"},
+		{id: " QQBrowser "},
+		{name: "QQ 浏览器"},
+		{name: "qq浏览器"},
+	}
+	for _, tc := range hiddenCases {
+		if !guiLoginChannelHidden(tc.id, tc.name) {
+			t.Fatalf("login channel id=%q name=%q must be hidden in the GUI", tc.id, tc.name)
+		}
+	}
+	visibleCases := []struct {
+		id   string
+		name string
+	}{
+		{},
+		{id: "pcmgr", name: "电脑管家"},
+		{id: "gameassist", name: "手游助手"},
+	}
+	for _, tc := range visibleCases {
+		if guiLoginChannelHidden(tc.id, tc.name) {
+			t.Fatalf("login channel id=%q name=%q must stay visible in the GUI", tc.id, tc.name)
 		}
 	}
 }
@@ -179,5 +214,23 @@ func TestMCPStatusDetectsListener(t *testing.T) {
 	status := b.MCPStatus()
 	if status["running"] != true || status["url"] != "http://127.0.0.1:"+port+"/mcp" {
 		t.Fatal("live listener not detected", status)
+	}
+}
+
+func TestFrontendHidesChannelIDsAndNames(t *testing.T) {
+	raw, err := os.ReadFile("frontend/dist/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	for _, token := range []string{
+		"HIDDEN_LOGIN_CHANNEL_TOKENS",
+		"'appstore'", "'yyb'", "'应用宝'",
+		"'qqbrowser'", "'qq'", "'qq浏览器'", "'qq 浏览器'",
+		"hiddenLoginChannel(c)",
+	} {
+		if !strings.Contains(html, token) {
+			t.Fatalf("frontend must contain %q", token)
+		}
 	}
 }

@@ -43,7 +43,7 @@ var assets embed.FS
 //go:embed assets/app_icon.jpg
 var iconData []byte
 
-const appVersion = "1.1.3"
+const appVersion = "1.1.4"
 
 // Repeated log lines are suppressed for this window after their timestamp is
 // removed; the 5s UI poller otherwise turns one failure into hundreds of rows.
@@ -417,12 +417,31 @@ func (b *Backend) ExportStatus(action, taskID string, limit int) (any, error) {
 	})
 }
 
-// hiddenGUIProviders are channels supported by the sidecar but intentionally
-// not exposed in the desktop GUI yet (QQ Browser has no launch-ticket chain).
+// hiddenGUIProviders are channels whose accounts are not shown in the desktop GUI.
+// QQ Browser has no launch-ticket chain, so its accounts stay hidden.
 var hiddenGUIProviders = map[string]bool{"qqbrowser": true}
+
+// hiddenGUILoginChannels are tokens removed from the scan-login channel picker.
+// The sidecar still supports them for API callers; the GUI simply does not expose
+// App Store or QQ Browser as selectable login channels. Both channel IDs and
+// display names are matched because the two are not guaranteed to change together.
+var hiddenGUILoginChannels = map[string]bool{
+	"appstore":  true,
+	"yyb":       true,
+	"应用宝":       true,
+	"qqbrowser": true,
+	"qq":        true,
+	"qq浏览器":     true,
+	"qq 浏览器":    true,
+}
 
 func guiProviderHidden(provider string) bool {
 	return hiddenGUIProviders[strings.ToLower(strings.TrimSpace(provider))]
+}
+
+func guiLoginChannelHidden(channel, name string) bool {
+	return hiddenGUILoginChannels[strings.ToLower(strings.TrimSpace(channel))] ||
+		hiddenGUILoginChannels[strings.ToLower(strings.TrimSpace(name))]
 }
 
 // LoginStatus returns masked account information plus service state. Failures
@@ -633,7 +652,7 @@ func (b *Backend) QRCreate(channel string) (any, error) {
 	b.qrLastState = ""
 	b.mu.Unlock()
 	channel = strings.TrimSpace(channel)
-	if guiProviderHidden(channel) {
+	if guiLoginChannelHidden(channel, "") {
 		return nil, fmt.Errorf("该登录渠道暂未开放")
 	}
 	if channel == "" {
@@ -666,7 +685,7 @@ func (b *Backend) LoginChannels() (any, error) {
 	}
 	items := make([]map[string]any, 0, len(channels))
 	for _, channel := range channels {
-		if guiProviderHidden(channel.ID) {
+		if guiLoginChannelHidden(channel.ID, channel.Name) {
 			continue
 		}
 		items = append(items, map[string]any{

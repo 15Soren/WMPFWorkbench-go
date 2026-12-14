@@ -941,6 +941,12 @@ function tickQR() {
 }
 
 const CHANNEL_KEY = 'qrChannel';
+const HIDDEN_LOGIN_CHANNEL_TOKENS = new Set(['appstore', 'yyb', '应用宝', 'qqbrowser', 'qq', 'qq浏览器', 'qq 浏览器']);
+function hiddenLoginChannel(c) {
+  const id = String((c && c.id) || '').trim().toLowerCase();
+  const name = String((c && c.name) || '').trim().toLowerCase();
+  return HIDDEN_LOGIN_CHANNEL_TOKENS.has(id) || HIDDEN_LOGIN_CHANNEL_TOKENS.has(name);
+}
 
 // The channel picker is built from the sidecar's own table, so a channel the
 // sidecar does not implement never appears. A single-channel sidecar keeps the
@@ -950,7 +956,8 @@ async function loadChannels() {
   const row = $('channelRow');
   try {
     const result = await api.LoginChannels();
-    const channels = ((result && result.channels) || []).filter(c => c.available !== false);
+    const channels = ((result && result.channels) || []).filter(c =>
+      c.available !== false && !hiddenLoginChannel(c));
     if (result && result.error) logAppend('读取登录渠道失败，使用默认渠道：' + result.error);
     if (!channels.length) { row.style.display = 'none'; return; }
     select.innerHTML = '';
