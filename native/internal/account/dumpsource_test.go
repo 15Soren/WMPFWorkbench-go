@@ -254,3 +254,29 @@ func TestDumpAccountReadsBarePerAccountFile(t *testing.T) {
 		t.Fatalf("lookup by identity failed: %v", err)
 	}
 }
+
+func TestDumpAccountNormalizesGameAssistProvider(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	dir := filepath.Join(home, "accounts")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The sidecar's enum serializes GameAssist as `game_assist`; older and new
+	// files both have to map to the canonical `gameassist` provider.
+	bare := `{"provider":"game_assist","identity":"gameassist:owGA","nick_name":"微信用户","state":"online","openid":"owGA","session":{"launch_buffer":"GABUF","credentials":{"access_token":"GAAT","open_id":"owGA","scope":"snsapi_login,snsapi_runtime_pcsdk"}}}`
+	path := filepath.Join(dir, "gameassist-gameassist_owGA.json")
+	if err := os.WriteFile(path, []byte(bare), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env, creds, err := readDumpAccountFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if creds["provider"] != "gameassist" {
+		t.Fatalf("provider=%v, want gameassist", creds["provider"])
+	}
+	if acc, _ := env["account"].(map[string]any); acc == nil || acc["provider"] != "gameassist" {
+		t.Fatalf("env account=%v", env["account"])
+	}
+}

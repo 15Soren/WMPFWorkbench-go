@@ -261,13 +261,14 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 	if expiresAt <= 0 {
 		expiresAt = time.Now().Unix() + u.ExpiresIn
 	}
+	provider := canonicalProvider(f.Account.Provider)
 	creds := map[string]any{
 		"openid": openID, "accesstoken": u.AccessToken, "refreshtoken": u.RefreshToken,
 		"logintype": u.LoginType, "scope": strings.Trim(u.Scope, "\""), "appid": "wxd44977328b36e647",
 		"nickname": f.Account.NickName, "expires_in": u.ExpiresIn,
 		"expires_at": float64(expiresAt),
 		"device_key": deviceKey,
-		"provider":   f.Account.Provider, "identity": identity,
+		"provider":   provider, "identity": identity,
 	}
 	pairs := map[string]string{}
 	for _, kv := range u.Cookies {
@@ -289,9 +290,21 @@ func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 	creds["wxapp_openid"] = ""
 	env := map[string]any{"credentials": creds, "login_buffer": launchBuffer, "launch_buffer": launchBuffer,
 		"account": map[string]any{"id": identity, "openid": openID, "identity": identity,
-			"provider": f.Account.Provider, "nickname": f.Account.NickName,
+			"provider": provider, "nickname": f.Account.NickName,
 			"avatar": f.Account.Avatar, "status": f.Account.State}}
 	return env, creds, nil
+}
+
+// canonicalProvider maps how the sidecar spells a channel to the id used by
+// the channel registry and launch gates. The sidecar's channel enum serializes
+// GameAssist as `game_assist`, while its id and identities use `gameassist`.
+func canonicalProvider(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "game_assist", "gameassist":
+		return "gameassist"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
 }
 
 func dumpMode(cfg *config.Store) bool {
