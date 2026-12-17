@@ -941,7 +941,7 @@ function tickQR() {
 }
 
 const CHANNEL_KEY = 'qrChannel';
-const HIDDEN_LOGIN_CHANNEL_TOKENS = new Set(['appstore', 'yyb', '应用宝', 'qqbrowser', 'qq', 'qq浏览器', 'qq 浏览器']);
+const HIDDEN_LOGIN_CHANNEL_TOKENS = new Set(['qqbrowser', 'qq', 'qq浏览器', 'qq 浏览器']);
 function hiddenLoginChannel(c) {
   const id = String((c && c.id) || '').trim().toLowerCase();
   const name = String((c && c.name) || '').trim().toLowerCase();

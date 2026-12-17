@@ -75,15 +75,11 @@ func TestHiddenGUIProvidersExcludeQQBrowser(t *testing.T) {
 	}
 }
 
-func TestHiddenGUILoginChannelsExcludeAppstoreAndQQBrowser(t *testing.T) {
+func TestHiddenGUILoginChannelsExcludeQQBrowser(t *testing.T) {
 	hiddenCases := []struct {
 		id   string
 		name string
 	}{
-		{id: "appstore"},
-		{id: " APPSTORE "},
-		{name: "应用宝"},
-		{id: "yyb"},
 		{id: "qqbrowser"},
 		{id: " QQBrowser "},
 		{name: "QQ 浏览器"},
@@ -99,6 +95,10 @@ func TestHiddenGUILoginChannelsExcludeAppstoreAndQQBrowser(t *testing.T) {
 		name string
 	}{
 		{},
+		{id: "appstore", name: "应用宝"},
+		{id: " APPSTORE "},
+		{id: "yyb"},
+		{name: "应用宝"},
 		{id: "pcmgr", name: "电脑管家"},
 		{id: "gameassist", name: "手游助手"},
 	}
@@ -225,12 +225,23 @@ func TestFrontendHidesChannelIDsAndNames(t *testing.T) {
 	html := string(raw)
 	for _, token := range []string{
 		"HIDDEN_LOGIN_CHANNEL_TOKENS",
-		"'appstore'", "'yyb'", "'应用宝'",
 		"'qqbrowser'", "'qq'", "'qq浏览器'", "'qq 浏览器'",
 		"hiddenLoginChannel(c)",
 	} {
 		if !strings.Contains(html, token) {
 			t.Fatalf("frontend must contain %q", token)
+		}
+	}
+	hiddenSet := ""
+	for _, line := range strings.Split(html, "\n") {
+		if strings.Contains(line, "HIDDEN_LOGIN_CHANNEL_TOKENS = new Set(") {
+			hiddenSet = line
+			break
+		}
+	}
+	for _, token := range []string{"'appstore'", "'yyb'", "'应用宝'"} {
+		if strings.Contains(hiddenSet, token) {
+			t.Fatalf("frontend must not hide App Store token %q: %s", token, hiddenSet)
 		}
 	}
 }

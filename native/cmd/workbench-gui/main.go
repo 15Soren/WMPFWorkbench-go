@@ -422,13 +422,11 @@ func (b *Backend) ExportStatus(action, taskID string, limit int) (any, error) {
 var hiddenGUIProviders = map[string]bool{"qqbrowser": true}
 
 // hiddenGUILoginChannels are tokens removed from the scan-login channel picker.
-// The sidecar still supports them for API callers; the GUI simply does not expose
-// App Store or QQ Browser as selectable login channels. Both channel IDs and
-// display names are matched because the two are not guaranteed to change together.
+// QQ Browser has no launch-ticket chain, so it stays hidden; App Store is
+// exposed again now that its login protocol matches the reference client.
+// Both channel IDs and display names are matched because the two are not
+// guaranteed to change together.
 var hiddenGUILoginChannels = map[string]bool{
-	"appstore":  true,
-	"yyb":       true,
-	"应用宝":       true,
 	"qqbrowser": true,
 	"qq":        true,
 	"qq浏览器":     true,
