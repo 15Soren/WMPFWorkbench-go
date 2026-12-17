@@ -785,6 +785,12 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	}
 	var encrypted map[string]any
 	hostAppID := "wxd44977328b36e647"
+	if loginProvider == "gameassist" {
+		// GameAssist tickets are issued for its own host appid (login buffer
+		// field 3); an App Store host appid makes the TranslateLink CGI reject
+		// the launch immediately with code 106 (kILinkTranslateLinkCgiRespInvalid).
+		hostAppID = "wxef99873dbfab493c"
+	}
 	if loginProvider == "pcmgr" {
 		encrypted, err = pcmgrFetchLaunchData(ctx, c, session, id, entry)
 		if err != nil {

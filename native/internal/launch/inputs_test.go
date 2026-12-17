@@ -281,6 +281,13 @@ func TestMintFreshGameAssistUsesSyzsLoginBuffer(t *testing.T) {
 	if err != nil || string(raw) != "R0EtVElDS0VU" {
 		t.Fatalf("ticket=%q err=%v", raw, err)
 	}
+	cfg, err := os.ReadFile(filepath.Join(dest, "launch.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(cfg, []byte("wxef99873dbfab493c")) || bytes.Contains(cfg, []byte("wxd44977328b36e647")) {
+		t.Fatalf("gameassist launch config must use its own host appid: %x", cfg)
+	}
 	if meta["login_sha256"] == "" {
 		t.Fatal("missing ticket fingerprint")
 	}
