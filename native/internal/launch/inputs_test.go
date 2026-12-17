@@ -96,8 +96,10 @@ func TestMintFreshFetchesTicketInsteadOfUsingCachedBuffer(t *testing.T) {
 		case "/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth":
 			ticketFetches++
 			body, _ := io.ReadAll(r.Body)
-			if !bytes.Contains(body, []byte(`"mydevice"`)) {
-				t.Errorf("user_id must be device_key, not guid; body=%s", body)
+			for _, want := range []string{`"unionid":{"value":["ow-app"]}`, `"user_id":{"value":["ow-app"]}`, `"user_type":{"value":[0]}`} {
+				if !bytes.Contains(body, []byte(want)) {
+					t.Errorf("body missing %s: %s", want, body)
+				}
 			}
 			io.WriteString(w, `{"code":0,"ext_info":{"list_s":{"login_buffer":{"value":["bmV3LXRpY2tldA=="]}}}}`)
 		default:
@@ -109,7 +111,7 @@ func TestMintFreshFetchesTicketInsteadOfUsingCachedBuffer(t *testing.T) {
 	client := New(nil)
 	client.Endpoint = srv.URL
 	client.Session = func(context.Context) (account.Session, error) {
-		return account.Session{Pairs: map[string]string{"guid": "guid", "device_key": "mydevice"}, SDKToken: "sdk-token", SDKScope: "snsapi_runtime_pcsdk", LoginBuffer: "b2xkLXRpY2tldA=="}, nil
+		return account.Session{Pairs: map[string]string{"guid": "guid", "device_key": "mydevice", "openid": "ow-app", "provider": "appstore"}, SDKToken: "sdk-token", SDKScope: "snsapi_runtime_pcsdk", LoginBuffer: "b2xkLXRpY2tldA=="}, nil
 	}
 	dest := filepath.Join(t.TempDir(), "inputs")
 	oldMeta, err := client.Mint(context.Background(), testID, "", filepath.Join(t.TempDir(), "old-inputs"))
@@ -225,5 +227,132 @@ func TestBuildConfigForHostUsesChannelIdentity(t *testing.T) {
 	}
 	if _, _, err := BuildConfigForHost(testID, "bad", map[string]any{"iv": "IV", "data": "DATA", "timestamp": "123", "authtag": "TAG"}); err == nil {
 		t.Fatal("invalid host appid must be refused")
+	}
+}
+
+func TestMintFreshGameAssistUsesSyzsLoginBuffer(t *testing.T) {
+	const syzsKey = "b33c215aeed11ecafdd81f1aaafee732"
+	var fetched int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pc_yyb_client/pcyyb_get_app_detail":
+			io.WriteString(w, `{"code":0,"data":{"apps":{"one":{"pkg_name":"wx0123456789abcdef","status":1,"game_type":2}}}}`)
+		case "/v3/pcyyb_encrypt_wx_mini_program_launch_param":
+			io.WriteString(w, `{"code":0,"encrypt_param":{"iv":"IV","data":"DATA","timestamp":"123","authtag":"TAG"}}`)
+		case "/v3/syzs_get_wx_login_buffer_auth":
+			fetched++
+			raw, _ := io.ReadAll(r.Body)
+			if r.Header.Get("Ual-Access-Businessid") != "syzslogin_auth" {
+				t.Errorf("business=%s", r.Header.Get("Ual-Access-Businessid"))
+			}
+			want := md5.Sum([]byte(string(raw) + r.Header.Get("Ual-Access-Timestamp") + syzsKey + r.Header.Get("Ual-Access-Nonce")))
+			if r.Header.Get("Ual-Access-Signature") != hex.EncodeToString(want[:]) {
+				t.Error("syzs login_buffer signature mismatch")
+			}
+			for _, needle := range []string{`"unionid":{"value":["ow-ga"]}`, `"user_id":{"value":["ow-ga"]}`, `"user_type":{"value":[1]}`} {
+				if !bytes.Contains(raw, []byte(needle)) {
+					t.Errorf("body missing %s: %s", needle, raw)
+				}
+			}
+			io.WriteString(w, `{"code":0,"extInfo":{"listS":{"login_buffer":{"value":["R0EtVElDS0VU"]}}}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	client := New(nil)
+	client.Endpoint = srv.URL
+	client.Session = func(context.Context) (account.Session, error) {
+		return account.Session{
+			Pairs:    map[string]string{"openid": "ow-ga", "accesstoken": "at-ga", "refreshtoken": "rt-ga", "logintype": "WX", "provider": "gameassist"},
+			SDKToken: "at-ga", SDKScope: "snsapi_login,snsapi_runtime_pcsdk", LoginBuffer: "b2xk",
+		}, nil
+	}
+	dest := filepath.Join(t.TempDir(), "inputs")
+	meta, err := client.MintFresh(context.Background(), testID, "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fetched != 1 {
+		t.Fatalf("syzs login_buffer called %d times, want 1", fetched)
+	}
+	raw, err := os.ReadFile(filepath.Join(dest, "login.txt"))
+	if err != nil || string(raw) != "R0EtVElDS0VU" {
+		t.Fatalf("ticket=%q err=%v", raw, err)
+	}
+	if meta["login_sha256"] == "" {
+		t.Fatal("missing ticket fingerprint")
+	}
+}
+
+func TestRefreshGameAssistUsesSyzsEndpoints(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		raw, _ := io.ReadAll(r.Body)
+		if r.Header.Get("Ual-Access-Businessid") != "syzslogin" {
+			t.Errorf("business=%s", r.Header.Get("Ual-Access-Businessid"))
+		}
+		want := md5.Sum([]byte(string(raw) + r.Header.Get("Ual-Access-Timestamp") + "syzslogin" + r.Header.Get("Ual-Access-Nonce")))
+		if r.Header.Get("Ual-Access-Signature") != hex.EncodeToString(want[:]) {
+			t.Error("syzs signature mismatch")
+		}
+		if !bytes.Contains(raw, []byte(`"loginType":"WX"`)) || !bytes.Contains(raw, []byte(`"refreshToken":"rt-ga"`)) {
+			t.Errorf("body=%s", raw)
+		}
+		switch r.URL.Path {
+		case "/v3/syzs_refresh_token":
+			io.WriteString(w, `{"code":-109,"msg":"RC_PARAMS_INVALID"}`)
+		case "/v3/syzs_check_login":
+			io.WriteString(w, `{"code":0,"msg":"","userInfo":{"openId":"","accessToken":"at-ga","refreshToken":"rt-ga","loginType":"WX","expiresIn":"7200"}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	client := New(nil)
+	client.Endpoint = srv.URL
+	session := account.Session{
+		Pairs:    map[string]string{"openid": "ow-ga", "accesstoken": "at-old", "refreshtoken": "rt-ga", "logintype": "wx", "provider": "gameassist"},
+		SDKToken: "at-old",
+	}
+	access, refresh, err := client.refreshAccessToken(context.Background(), session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access != "at-ga" || refresh != "rt-ga" {
+		t.Fatalf("tokens=%q,%q", access, refresh)
+	}
+	if len(paths) != 2 || paths[0] != "/v3/syzs_refresh_token" || paths[1] != "/v3/syzs_check_login" {
+		t.Fatalf("paths=%v", paths)
+	}
+}
+
+func TestRefreshAppStoreUsesReferenceSignature(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/pc_yyb/pcyyb_refresh_token" || r.Header.Get("Ual-Access-Businessid") != "pc_yyb" {
+			t.Errorf("path=%s business=%s", r.URL.Path, r.Header.Get("Ual-Access-Businessid"))
+		}
+		raw, _ := io.ReadAll(r.Body)
+		want := md5.Sum([]byte(string(raw) + r.Header.Get("Ual-Access-Timestamp") + r.Header.Get("Ual-Access-Nonce")))
+		if r.Header.Get("Ual-Access-Signature") != hex.EncodeToString(want[:]) {
+			t.Error("pc_yyb refresh signature mismatch")
+		}
+		io.WriteString(w, `{"code":0,"user_info":{"open_id":"OW","access_token":"AT-new","refresh_token":"RT-new"}}`)
+	}))
+	defer srv.Close()
+	client := New(nil)
+	client.Endpoint = srv.URL
+	session := account.Session{
+		Pairs:    map[string]string{"openid": "OW", "accesstoken": "AT-old", "refreshtoken": "RT-old", "logintype": "WX", "provider": "appstore"},
+		SDKToken: "AT-old",
+	}
+	access, refresh, err := client.refreshAccessToken(context.Background(), session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access != "AT-new" || refresh != "RT-new" {
+		t.Fatalf("tokens=%q,%q", access, refresh)
 	}
 }

@@ -317,9 +317,13 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 	if refresh == "" {
 		return "", "", errors.New("PCSDK refresh token 缺失")
 	}
+	loginType := strings.ToUpper(strings.TrimSpace(session.Pairs["logintype"]))
+	if loginType == "" {
+		loginType = "WX"
+	}
 	payload := map[string]any{"userInfo": map[string]any{
 		"openId": openID, "refreshToken": refresh,
-		"accessToken": session.SDKToken, "loginType": session.Pairs["logintype"],
+		"accessToken": session.SDKToken, "loginType": loginType,
 	}}
 	var body bytes.Buffer
 	enc := json.NewEncoder(&body)
@@ -328,33 +332,64 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 		return "", "", errors.New("刷新请求编码失败")
 	}
 	raw := bytes.TrimSuffix(body.Bytes(), []byte{'\n'})
+	// App Store refreshes on pc_yyb; GameAssist credentials live on the syzslogin
+	// business (reference RefreshCredentials/refreshGameAssist).
+	path, business, key, checkPath := "/pc_yyb/pcyyb_refresh_token", "pc_yyb", "", "/pc_yyb/pcyyb_check_login"
+	if strings.TrimSpace(session.Pairs["provider"]) == "gameassist" {
+		path, business, key, checkPath = "/v3/syzs_refresh_token", "syzslogin", "syzslogin", "/v3/syzs_check_login"
+	}
+	access, nextRefresh, code, err := c.postRefresh(ctx, session, raw, path, business, key)
+	if err == nil && code == 0 {
+		return access, nextRefresh, nil
+	}
+	if code == -109 && checkPath != "" {
+		checkedAccess, checkedRefresh, checkedCode, checkErr := c.postRefresh(ctx, session, raw, checkPath, business, key)
+		if checkErr == nil && checkedCode == 0 {
+			return checkedAccess, checkedRefresh, nil
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("%v; check login: %v", err, checkErr)
+		}
+		if checkErr != nil {
+			return "", "", checkErr
+		}
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return "", "", fmt.Errorf("access_token 刷新被拒 (code=%d)", code)
+}
+
+// postRefresh performs one signed refresh/check-login request. The signature and
+// answer shape mirror protocol.requestCredentials: md5(body+timestamp+key+nonce),
+// snake_case or camelCase user info, code as number or numeric string.
+func (c *Client) postRefresh(ctx context.Context, session account.Session, raw []byte, path, business, key string) (string, string, int, error) {
 	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	nonceBig, err := rand.Int(rand.Reader, big.NewInt(10000))
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	nonce := nonceBig.String()
 	var requestID [8]byte
 	if _, err := rand.Read(requestID[:]); err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
-	// Same salt/key as other signed Ual-Access requests.
-	hash := md5.Sum([]byte(string(raw) + ts + "df683a7f1c814b4f" + "84e752c6ed95c057" + nonce))
-	req, err := http.NewRequestWithContext(ctx, "POST", c.Endpoint+"/pc_yyb/pcyyb_refresh_token", bytes.NewReader(raw))
+	hash := md5.Sum([]byte(string(raw) + ts + key + nonce))
+	req, err := http.NewRequestWithContext(ctx, "POST", c.Endpoint+path, bytes.NewReader(raw))
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	headers := map[string]string{
 		"Content-Type": "application/json",
 		"User-Agent":   "Mozilla/5.0", "Origin": "https://pc.yyb.qq.com", "Referer": "https://pc.yyb.qq.com/",
-		"Ual-Access-Businessid": "pc_yyb", "Ual-Access-Timestamp": ts,
+		"Ual-Access-Businessid": business, "Ual-Access-Timestamp": ts,
 		"Ual-Access-Nonce": nonce, "Ual-Access-Signature": hex.EncodeToString(hash[:]),
 		"Ual-Access-Requestid": hex.EncodeToString(requestID[:]),
 	}
 	if guid := session.Pairs["guid"]; guid != "" {
 		headers["Ual-Access-Guid"] = guid
 	}
-	if openID != "" {
+	if openID := session.Pairs["openid"]; openID != "" {
 		headers["Ual-Access-Openid"] = openID
 	}
 	for k, v := range headers {
@@ -362,78 +397,112 @@ func (c *Client) refreshAccessToken(ctx context.Context, session account.Session
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("刷新请求失败: %w", err)
+		return "", "", 0, fmt.Errorf("刷新请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", fmt.Errorf("刷新请求返回 HTTP %d", resp.StatusCode)
-	}
-	newToken := ""
-	for _, ck := range resp.Cookies() {
-		if strings.EqualFold(ck.Name, "accesstoken") && ck.Value != "" {
-			newToken = ck.Value
-		}
+		return "", "", 0, fmt.Errorf("刷新请求返回 HTTP %d", resp.StatusCode)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if readErr != nil {
-		return "", "", fmt.Errorf("读取刷新响应失败: %w", readErr)
+		return "", "", 0, fmt.Errorf("读取刷新响应失败: %w", readErr)
 	}
-	var answer struct {
-		Ret      int    `json:"ret"`
-		Code     int    `json:"code"`
-		Msg      string `json:"msg"`
-		UserInfo struct {
-			AccessToken  string `json:"access_token"`
-			RefreshToken string `json:"refresh_token"`
-			OpenID       string `json:"openid"`
-		} `json:"user_info"`
+	var response map[string]any
+	if json.Unmarshal(data, &response) != nil || response == nil {
+		return "", "", 0, fmt.Errorf("刷新响应无效（HTTP %d）", resp.StatusCode)
 	}
-	if json.Unmarshal(data, &answer) != nil {
-		return "", "", fmt.Errorf("刷新响应无效（HTTP %d）", resp.StatusCode)
-	}
-	if answer.Ret != 0 || answer.Code != 0 {
-		return "", "", fmt.Errorf("access_token 刷新被拒 (ret=%d, code=%d, msg=%s)", answer.Ret, answer.Code, answer.Msg)
-	}
-	if answer.UserInfo.AccessToken != "" {
-		newToken = answer.UserInfo.AccessToken
-	}
-	if newToken == "" {
-		cookies := []string{}
-		for _, ck := range resp.Cookies() {
-			cookies = append(cookies, ck.Name)
+	code := responseCode(response)
+	if code != 0 {
+		msg := text(response["msg"])
+		if msg == "" {
+			msg = text(response["message"])
 		}
-		return "", "", fmt.Errorf("刷新响应未返回新 access_token (ret=%d code=%d cookies=%v)",
-			answer.Ret, answer.Code, cookies)
+		return "", "", code, fmt.Errorf("access_token 刷新被拒 (code=%d, msg=%s)", code, msg)
 	}
-	nextRefresh := answer.UserInfo.RefreshToken
+	info := object(response["userInfo"])
+	if len(info) == 0 {
+		info = object(response["user_info"])
+	}
+	access := firstString(info, "accessToken", "access_token")
+	nextRefresh := firstString(info, "refreshToken", "refresh_token")
+	if access == "" {
+		for _, ck := range resp.Cookies() {
+			if strings.EqualFold(ck.Name, "accesstoken") && ck.Value != "" {
+				access = ck.Value
+			}
+		}
+	}
+	if access == "" && (firstString(info, "openId", "open_id") != "" ||
+		nextRefresh != "" || firstString(info, "expiresIn", "expires_in") != "") {
+		// syzs refresh/check-login answers may keep the tokens and only carry
+		// user info; the held access token stays valid in that case.
+		access = session.SDKToken
+	}
+	if access == "" {
+		return "", "", 0, fmt.Errorf("刷新响应未返回新 access_token (code=%d)", code)
+	}
 	if nextRefresh == "" {
-		nextRefresh = refresh
+		nextRefresh = session.Pairs["refreshtoken"]
 	}
-	return newToken, nextRefresh, nil
+	return access, nextRefresh, 0, nil
 }
 
-// mintBuffer calls the one-time buffer endpoint with the given access token.
+func responseCode(response map[string]any) int {
+	switch value := response["code"].(type) {
+	case float64:
+		return int(value)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(value))
+		return n
+	default:
+		return integer(response["code"])
+	}
+}
+
+func firstString(info map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(text(info[key])); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// mintBuffer mints a one-time login ticket with the reference protocol for the
+// account's channel: App Store on pc_yyb_auth (user_type 0), GameAssist on
+// /v3/syzs_get_wx_login_buffer_auth under syzslogin_auth (user_type 1).
 func (c *Client) mintBuffer(ctx context.Context, session account.Session, accessToken string) (string, error) {
-	// The buffer endpoint's user_id is the *device key*, not the Ual-Access-Guid
-	// cookie (dump accounts have no guid). wxapkg-dump mints with "default".
-	deviceKey := session.Pairs["device_key"]
-	if deviceKey == "" {
-		deviceKey = "default"
+	openID := strings.TrimSpace(session.Pairs["openid"])
+	endpoint := "/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth"
+	business, key, userType := "pc_yyb_auth", "wgrdg373hy26ww2", 0
+	if strings.TrimSpace(session.Pairs["provider"]) == "gameassist" {
+		endpoint = "/v3/syzs_get_wx_login_buffer_auth"
+		business, key, userType = "syzslogin_auth", "b33c215aeed11ecafdd81f1aaafee732", 1
 	}
 	payload := map[string]any{"extInfo": map[string]any{"listS": map[string]any{
-		"unionid":      map[string]any{"value": []any{nil}},
-		"user_id":      map[string]any{"value": []string{deviceKey}},
+		"unionid":      map[string]any{"value": []any{openID}},
+		"user_id":      map[string]any{"value": []any{openID}},
 		"access_token": map[string]any{"value": []string{accessToken}},
-	}, "listI": map[string]any{"user_type": map[string]any{"value": []int{1}}}}}
-	res, err := c.post(ctx, session, "/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth", payload, "pc_yyb_auth", "wgrdg373hy26ww2", "")
+	}, "listI": map[string]any{"user_type": map[string]any{"value": []int{userType}}}}}
+	res, err := c.post(ctx, session, endpoint, payload, business, key, "")
 	if err != nil {
 		return "", err
 	}
-	values, _ := object(object(object(res["ext_info"])["list_s"])["login_buffer"])["value"].([]any)
-	if len(values) == 0 {
-		return "", errors.New("刷新响应未返回 login_buffer")
+	candidates := []any{
+		object(object(object(res["ext_info"])["list_s"])["login_buffer"])["value"],
+		object(object(object(res["extInfo"])["listS"])["login_buffer"])["value"],
+		object(object(object(res["extInfo"])["list_s"])["login_buffer"])["value"],
+		object(object(object(res["ext_info"])["listS"])["login_buffer"])["value"],
 	}
-	return text(values[0]), nil
+	for _, raw := range candidates {
+		values, _ := raw.([]any)
+		if len(values) > 0 {
+			if ticket := text(values[0]); ticket != "" {
+				return ticket, nil
+			}
+		}
+	}
+	return "", errors.New("刷新响应未返回 login_buffer")
 }
 
 // replaceCookieValue rewrites one name=value pair in a Cookie header,
