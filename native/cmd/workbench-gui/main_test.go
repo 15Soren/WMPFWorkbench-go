@@ -64,18 +64,21 @@ func TestToolsTogglePersists(t *testing.T) {
 	}
 }
 
-func TestHiddenGUIProvidersExcludeQQBrowser(t *testing.T) {
+func TestHiddenGUIProvidersExcludeQQBrowserAndGameAssist(t *testing.T) {
 	if !guiProviderHidden("qqbrowser") || !guiProviderHidden(" QQBrowser ") {
 		t.Fatal("qbbrowser accounts must be hidden in the GUI")
 	}
-	for _, visible := range []string{"", "appstore", "pcmgr", "gameassist"} {
+	if !guiProviderHidden("gameassist") || !guiProviderHidden(" GAME_ASSIST ") {
+		t.Fatal("gameassist accounts must be hidden in the GUI")
+	}
+	for _, visible := range []string{"", "appstore", "pcmgr"} {
 		if guiProviderHidden(visible) {
 			t.Fatalf("provider %q accounts must stay visible in the GUI", visible)
 		}
 	}
 }
 
-func TestHiddenGUILoginChannelsExcludeQQBrowser(t *testing.T) {
+func TestHiddenGUILoginChannelsExcludeQQBrowserAndGameAssist(t *testing.T) {
 	hiddenCases := []struct {
 		id   string
 		name string
@@ -84,6 +87,9 @@ func TestHiddenGUILoginChannelsExcludeQQBrowser(t *testing.T) {
 		{id: " QQBrowser "},
 		{name: "QQ 浏览器"},
 		{name: "qq浏览器"},
+		{id: "gameassist"},
+		{id: " GAME_ASSIST "},
+		{name: "手游助手"},
 	}
 	for _, tc := range hiddenCases {
 		if !guiLoginChannelHidden(tc.id, tc.name) {
@@ -100,7 +106,6 @@ func TestHiddenGUILoginChannelsExcludeQQBrowser(t *testing.T) {
 		{id: "yyb"},
 		{name: "应用宝"},
 		{id: "pcmgr", name: "电脑管家"},
-		{id: "gameassist", name: "手游助手"},
 	}
 	for _, tc := range visibleCases {
 		if guiLoginChannelHidden(tc.id, tc.name) {
@@ -226,6 +231,7 @@ func TestFrontendHidesChannelIDsAndNames(t *testing.T) {
 	for _, token := range []string{
 		"HIDDEN_LOGIN_CHANNEL_TOKENS",
 		"'qqbrowser'", "'qq'", "'qq浏览器'", "'qq 浏览器'",
+		"'gameassist'", "'game_assist'", "'手游助手'",
 		"hiddenLoginChannel(c)",
 	} {
 		if !strings.Contains(html, token) {

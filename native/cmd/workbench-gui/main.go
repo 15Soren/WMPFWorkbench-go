@@ -418,19 +418,27 @@ func (b *Backend) ExportStatus(action, taskID string, limit int) (any, error) {
 }
 
 // hiddenGUIProviders are channels whose accounts are not shown in the desktop GUI.
-// QQ Browser has no launch-ticket chain, so its accounts stay hidden.
-var hiddenGUIProviders = map[string]bool{"qqbrowser": true}
+// QQ Browser has no launch-ticket chain; GameAssist applets are rejected by the
+// TranslateLink gateway, so both accounts stay hidden.
+var hiddenGUIProviders = map[string]bool{
+	"qqbrowser":   true,
+	"gameassist":  true,
+	"game_assist": true,
+}
 
 // hiddenGUILoginChannels are tokens removed from the scan-login channel picker.
-// QQ Browser has no launch-ticket chain, so it stays hidden; App Store is
-// exposed again now that its login protocol matches the reference client.
+// QQ Browser and GameAssist stay hidden; App Store is exposed again now that
+// its login protocol matches the reference client.
 // Both channel IDs and display names are matched because the two are not
 // guaranteed to change together.
 var hiddenGUILoginChannels = map[string]bool{
-	"qqbrowser": true,
-	"qq":        true,
-	"qq浏览器":     true,
-	"qq 浏览器":    true,
+	"qqbrowser":   true,
+	"qq":          true,
+	"qq浏览器":       true,
+	"qq 浏览器":      true,
+	"gameassist":  true,
+	"game_assist": true,
+	"手游助手":        true,
 }
 
 func guiProviderHidden(provider string) bool {
